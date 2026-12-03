@@ -16,7 +16,7 @@ const {
   transactionTypeLabel,
   paymentMethodLabel,
 } = useFormatters()
-const { dataVersion, openIncomeModal, openExpenseModal, openTransferModal } = useOperationModals()
+const { dataVersion } = useOperationModals()
 
 const historyPanelRef = ref<{ refresh: () => Promise<void> } | null>(null)
 
@@ -335,6 +335,17 @@ async function confirmDeleteTransaction() {
       </div>
     </div>
 
+    <!-- Discreet Module Mini-Tutorial -->
+    <ModuleHelpBanner
+      storage-key="calendario"
+      title="¿Cómo usar el Calendario?"
+      summary="Mira de un vistazo qué días entraron ventas, salieron gastos o compraste dólares."
+      :tips="[
+        'Toca cualquier día del calendario para ver el detalle de ese día y editar o eliminar movimientos.',
+        'También puedes agregar un ingreso, egreso o transferencia directamente con la fecha de ese día.',
+      ]"
+    />
+
     <!-- ================================================================ -->
     <!-- CALENDAR MODE                                                    -->
     <!-- ================================================================ -->
@@ -519,27 +530,24 @@ async function confirmDeleteTransaction() {
           </div>
 
           <div class="flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="btn-primary min-h-[38px] px-3 py-1.5 text-xs"
-              @click="openIncomeModal({ date: selectedDateKey })"
+            <NuxtLink
+              :to="{ path: '/sales/new', query: { date: selectedDateKey } }"
+              class="btn-primary min-h-[40px] px-3.5 py-1.5 text-xs"
             >
               + Ingreso
-            </button>
-            <button
-              type="button"
-              class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
-              @click="openExpenseModal({ date: selectedDateKey })"
+            </NuxtLink>
+            <NuxtLink
+              :to="{ path: '/cash-out/new', query: { date: selectedDateKey } }"
+              class="btn-secondary min-h-[40px] px-3.5 py-1.5 text-xs"
             >
               − Egreso
-            </button>
-            <button
-              type="button"
-              class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
-              @click="openTransferModal({ date: selectedDateKey })"
+            </NuxtLink>
+            <NuxtLink
+              :to="{ path: '/transfers/new', query: { date: selectedDateKey } }"
+              class="btn-secondary min-h-[40px] px-3.5 py-1.5 text-xs"
             >
               ⇄ Transferencia
-            </button>
+            </NuxtLink>
           </div>
         </div>
 

@@ -44,6 +44,71 @@ export type TransactionRow = {
   change_ves: number | string
   applied_rate_id: string | null
   description: string | null
+  category_name: string | null
+  created_at: string
+}
+
+export type CategoryKind = 'INCOME' | 'EXPENSE'
+
+export type CategoryRow = {
+  id: string
+  kind: CategoryKind
+  name: string
+  is_system: boolean
+  created_at: string
+}
+
+export type CreditCurrency = 'USD' | 'VES'
+export type CreditPaymentPlan = 'SINGLE' | 'INSTALLMENTS'
+export type CreditRateSource = 'USDT' | 'EUR' | 'CUSTOM'
+export type CreditStatus = 'OPEN' | 'PARTIAL' | 'PAID' | 'CANCELLED'
+export type InstallmentStatus = 'PENDING' | 'PARTIAL' | 'PAID'
+
+export type CreditRow = {
+  id: string
+  customer_id: string
+  currency: CreditCurrency
+  principal_amount: number | string
+  paid_amount: number | string
+  reference_currency_code: CreditRateSource
+  initial_rate: number | string
+  payment_plan: CreditPaymentPlan
+  installment_count: number
+  frequency_days: number
+  issued_at: string
+  first_due_date: string
+  reason: string
+  notes: string | null
+  status: CreditStatus
+  created_at: string
+  updated_at: string
+}
+
+export type CreditInstallmentRow = {
+  id: string
+  credit_id: string
+  installment_number: number
+  due_date: string
+  expected_amount: number | string
+  paid_amount: number | string
+  status: InstallmentStatus
+  paid_at: string | null
+  applied_rate: number | string | null
+}
+
+export type CreditPaymentRow = {
+  id: string
+  credit_id: string
+  installment_id: string | null
+  transaction_id: string | null
+  payment_method: 'USD_CASH' | 'VES_BANK'
+  amount_credit_currency: number | string
+  amount_usd: number | string
+  amount_ves: number | string
+  applied_rate: number | string
+  rate_source: CreditRateSource
+  notes: string | null
+  paid_at: string
   created_at: string
 }
 
@@ -145,6 +210,7 @@ export interface UpdateTransactionDto {
   appliedRateId: string | null
   customerId: string | null
   description: string | null
+  categoryName?: string | null
   createdAt: string
 }
 
@@ -218,6 +284,7 @@ export interface TransactionDetailDto {
   changeUsd: number
   changeVes: number
   description: string | null
+  categoryName?: string | null
   createdAt: string
   customerId: string | null
   customerName: string | null
@@ -328,6 +395,119 @@ export interface CustomerDirectoryItemDto {
   banknotes: CustomerBanknoteHistoryItem[]
 }
 
+export interface CategoryDto {
+  id: string
+  kind: CategoryKind
+  name: string
+  isSystem: boolean
+}
+
+export interface ExchangeRateGapDto {
+  fromRate: number
+  toRate: number
+  diffBs: number
+  percentChange: number
+  usdImpact: number
+  label: string
+}
+
+export interface CreditInstallmentDto {
+  id: string
+  creditId: string
+  installmentNumber: number
+  dueDate: string
+  expectedAmount: number
+  paidAmount: number
+  remainingAmount: number
+  status: InstallmentStatus
+  isOverdue: boolean
+  paidAt: string | null
+  appliedRate: number | null
+}
+
+export interface CreditPaymentDto {
+  id: string
+  creditId: string
+  installmentId: string | null
+  transactionId: string | null
+  paymentMethod: 'USD_CASH' | 'VES_BANK'
+  amountCreditCurrency: number
+  amountUsd: number
+  amountVes: number
+  appliedRate: number
+  rateSource: CreditRateSource
+  notes: string | null
+  paidAt: string
+  gapVsInitial: ExchangeRateGapDto | null
+  gapVsPreviousPayment: ExchangeRateGapDto | null
+}
+
+export interface CreditDetailDto {
+  id: string
+  customerId: string
+  customerName: string
+  customerPhone: string | null
+  currency: CreditCurrency
+  principalAmount: number
+  paidAmount: number
+  remainingAmount: number
+  referenceCurrencyCode: CreditRateSource
+  initialRate: number
+  currentReferenceRate: number | null
+  paymentPlan: CreditPaymentPlan
+  installmentCount: number
+  paidInstallmentsCount: number
+  pendingInstallmentsCount: number
+  overdueInstallmentsCount: number
+  frequencyDays: number
+  issuedAt: string
+  firstDueDate: string
+  nextDueDate: string | null
+  reason: string
+  notes: string | null
+  status: CreditStatus
+  isOverdue: boolean
+  gapVsCurrentRate: ExchangeRateGapDto | null
+  installments: CreditInstallmentDto[]
+  payments: CreditPaymentDto[]
+}
+
+export type SmartAlertSeverity = 'warning' | 'danger' | 'info'
+export type SmartAlertType = 'BUY_USD_TODAY' | 'DAYS_WITHOUT_USD_PURCHASE' | 'RATE_DEVALUATION'
+
+export interface SmartAlertItemDto {
+  id: string
+  type: SmartAlertType
+  severity: SmartAlertSeverity
+  title: string
+  message: string
+  metricLabel?: string
+  actionLabel?: string
+  actionModal?: 'transfer' | 'credits'
+}
+
+export interface SmartAlertsResponse {
+  generatedAt: string
+  latestUsdtRate: number | null
+  latestEurRate: number | null
+  bankBalanceVes: number
+  alerts: SmartAlertItemDto[]
+}
+
+export interface CreditsListResponse {
+  items: CreditDetailDto[]
+  summary: {
+    activeDebtorsCount: number
+    openCreditsCount: number
+    overdueCreditsCount: number
+    totalRemainingUsd: number
+    totalRemainingVes: number
+    totalRemainingUsdEquivalent: number
+    latestReferenceRate: number | null
+  }
+  alerts: SmartAlertItemDto[]
+}
+
 // ============================================================================
 // Supabase Generated-Style Database Map (Strict typing for serverSupabaseClient)
 // ============================================================================
@@ -385,6 +565,7 @@ export type Database = {
           change_ves?: number | string
           applied_rate_id?: string | null
           description?: string | null
+          category_name?: string | null
           created_at?: string
         }
         Update: {
@@ -398,6 +579,7 @@ export type Database = {
           change_ves?: number | string
           applied_rate_id?: string | null
           description?: string | null
+          category_name?: string | null
           created_at?: string
         }
         Relationships: [
@@ -465,6 +647,125 @@ export type Database = {
           },
         ]
       }
+      categories: {
+        Row: CategoryRow
+        Insert: {
+          id?: string
+          kind: CategoryKind
+          name: string
+          is_system?: boolean
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          kind?: CategoryKind
+          name?: string
+          is_system?: boolean
+          created_at?: string
+        }
+        Relationships: []
+      }
+      credits: {
+        Row: CreditRow
+        Insert: {
+          id?: string
+          customer_id: string
+          currency: CreditCurrency
+          principal_amount: number | string
+          paid_amount?: number | string
+          reference_currency_code?: CreditRateSource
+          initial_rate: number | string
+          payment_plan?: CreditPaymentPlan
+          installment_count?: number
+          frequency_days?: number
+          issued_at?: string
+          first_due_date?: string
+          reason: string
+          notes?: string | null
+          status?: CreditStatus
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          customer_id?: string
+          currency?: CreditCurrency
+          principal_amount?: number | string
+          paid_amount?: number | string
+          reference_currency_code?: CreditRateSource
+          initial_rate?: number | string
+          payment_plan?: CreditPaymentPlan
+          installment_count?: number
+          frequency_days?: number
+          issued_at?: string
+          first_due_date?: string
+          reason?: string
+          notes?: string | null
+          status?: CreditStatus
+          created_at?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      credit_installments: {
+        Row: CreditInstallmentRow
+        Insert: {
+          id?: string
+          credit_id: string
+          installment_number: number
+          due_date: string
+          expected_amount: number | string
+          paid_amount?: number | string
+          status?: InstallmentStatus
+          paid_at?: string | null
+          applied_rate?: number | string | null
+        }
+        Update: {
+          id?: string
+          credit_id?: string
+          installment_number?: number
+          due_date?: string
+          expected_amount?: number | string
+          paid_amount?: number | string
+          status?: InstallmentStatus
+          paid_at?: string | null
+          applied_rate?: number | string | null
+        }
+        Relationships: []
+      }
+      credit_payments: {
+        Row: CreditPaymentRow
+        Insert: {
+          id?: string
+          credit_id: string
+          installment_id?: string | null
+          transaction_id?: string | null
+          payment_method: 'USD_CASH' | 'VES_BANK'
+          amount_credit_currency: number | string
+          amount_usd?: number | string
+          amount_ves?: number | string
+          applied_rate: number | string
+          rate_source?: CreditRateSource
+          notes?: string | null
+          paid_at?: string
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          credit_id?: string
+          installment_id?: string | null
+          transaction_id?: string | null
+          payment_method?: 'USD_CASH' | 'VES_BANK'
+          amount_credit_currency?: number | string
+          amount_usd?: number | string
+          amount_ves?: number | string
+          applied_rate?: number | string
+          rate_source?: CreditRateSource
+          notes?: string | null
+          paid_at?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       vw_account_summary: {
@@ -490,6 +791,7 @@ export type Database = {
           p_change_banknote_ids?: string[]
           p_transaction_type?: 'SALE' | 'INCOME'
           p_created_at?: string | null
+          p_category_name?: string | null
         }
         Returns: {
           transaction_id: string
@@ -586,6 +888,7 @@ export type Database = {
           p_change_usd?: number
           p_change_banknotes?: Array<{ serial_number: string; denomination: number }>
           p_counterparty_full_name?: string | null
+          p_category_name?: string | null
         }
         Returns: {
           transaction_id: string
@@ -667,6 +970,62 @@ export type Database = {
           serial_number: string
           denomination: BanknoteDenomination
           parent_transaction_deleted: boolean
+        }
+      }
+      sp_create_credit: {
+        Args: {
+          p_currency: CreditCurrency
+          p_principal_amount: number
+          p_initial_rate: number
+          p_reference_currency_code?: CreditRateSource
+          p_payment_plan?: CreditPaymentPlan
+          p_installment_count?: number
+          p_frequency_days?: number
+          p_issued_at?: string | null
+          p_first_due_date?: string | null
+          p_customer_id?: string | null
+          p_customer_full_name?: string | null
+          p_customer_phone?: string | null
+          p_reason?: string | null
+          p_notes?: string | null
+        }
+        Returns: {
+          credit_id: string
+          customer_id: string
+          currency: CreditCurrency
+          principal_amount: number
+          installment_count: number
+          initial_rate: number
+          first_due_date: string
+          issued_at: string
+        }
+      }
+      sp_register_credit_payment: {
+        Args: {
+          p_credit_id: string
+          p_payment_method: 'USD_CASH' | 'VES_BANK'
+          p_amount_credit_currency: number
+          p_applied_rate: number
+          p_rate_source?: CreditRateSource
+          p_installment_id?: string | null
+          p_banknotes?: Array<{ serial_number: string; denomination: number }>
+          p_notes?: string | null
+          p_paid_at?: string | null
+        }
+        Returns: {
+          payment_id: string
+          credit_id: string
+          transaction_id: string
+          customer_name: string
+          payment_method: 'USD_CASH' | 'VES_BANK'
+          amount_credit_currency: number
+          amount_usd: number
+          amount_ves: number
+          applied_rate: number
+          new_credit_paid_amount: number
+          new_credit_status: CreditStatus
+          banknotes_inserted: number
+          paid_at: string
         }
       }
     }

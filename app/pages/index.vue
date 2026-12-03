@@ -2,22 +2,28 @@
 import { computed, ref, watch } from 'vue'
 import {
   ALLOWED_DENOMINATIONS,
+  type CategoryDto,
   type CustomerDirectoryItemDto,
   type DashboardSummaryResponse,
   type ExchangeRateHistoryItemDto,
+  type SmartAlertsResponse,
 } from '~/types/database'
 
 const { formatUsd, formatVes } = useFormatters()
-const { dataVersion, openIncomeModal, openExpenseModal, openTransferModal } = useOperationModals()
+const { dataVersion } = useOperationModals()
 
 const [
   { data, pending, error, refresh },
   { data: customersData, refresh: refreshCustomers },
   { data: ratesData, refresh: refreshRates },
+  { data: alertsData, refresh: refreshAlerts },
+  { data: categoriesData },
 ] = await Promise.all([
   useFetch<DashboardSummaryResponse>('/api/dashboard'),
   useFetch<{ items: CustomerDirectoryItemDto[] }>('/api/customers'),
   useFetch<{ items: ExchangeRateHistoryItemDto[] }>('/api/exchange-rates'),
+  useFetch<SmartAlertsResponse>('/api/alerts'),
+  useFetch<{ items: CategoryDto[] }>('/api/categories'),
 ])
 
 const historyPanelRef = ref<{ refresh: () => Promise<void> } | null>(null)
@@ -45,6 +51,7 @@ async function refreshAll() {
     refresh(),
     refreshCustomers(),
     refreshRates(),
+    refreshAlerts(),
     historyPanelRef.value?.refresh(),
   ])
 }
@@ -59,39 +66,41 @@ watch(dataVersion, () => {
     <!-- Top title & responsive quick actions -->
     <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
       <div class="min-w-0">
-        <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">Resumen de Caja</h1>
+        <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">Resumen de tu Caja</h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Saldos en tiempo real de efectivo USD y banco Bs.D.
+          Cuánto tienes ahorita en dólares en efectivo ($) y en tu banco en bolívares (Bs).
         </p>
       </div>
 
       <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-        <button
-          type="button"
-          class="btn-primary text-xs sm:text-sm"
-          @click="openIncomeModal()"
-        >
+        <NuxtLink to="/sales/new" class="btn-primary text-xs sm:text-sm">
           + Nuevo Ingreso
-        </button>
-        <button
-          type="button"
-          class="btn-secondary text-xs sm:text-sm"
-          @click="openExpenseModal()"
-        >
+        </NuxtLink>
+        <NuxtLink to="/cash-out/new" class="btn-secondary text-xs sm:text-sm">
           − Nuevo Egreso
-        </button>
-        <button
-          type="button"
-          class="btn-secondary text-xs sm:text-sm"
-          @click="openTransferModal()"
-        >
-          ⇄ Nueva Transferencia
-        </button>
-        <NuxtLink to="/banknotes" class="btn-secondary text-xs sm:text-sm">
-          Buscar Serial
+        </NuxtLink>
+        <NuxtLink to="/transfers/new" class="btn-secondary text-xs sm:text-sm">
+          ⇄ Transferencia
+        </NuxtLink>
+        <NuxtLink to="/credits/new" class="btn-secondary text-xs sm:text-sm">
+          ⏱ Nuevo Fiado
         </NuxtLink>
       </div>
     </div>
+
+    <!-- Discreet Module Mini-Tutorial -->
+    <ModuleHelpBanner
+      storage-key="resumen"
+      title="Bienvenido a tu Resumen de Caja"
+      summary="Aquí ves al instante cuánta plata tienes en dólares ($) y en bolívares (Bs), tus billetes por denominación y alertas de tasa."
+      :tips="[
+        'Usa los botones de arriba para anotar entradas (Ingresos), pagos (Egresos), cambios Bs ⇄ $ (Transferencias) o ventas fiadas (Fiados).',
+        'Si cobras en bolívares, mira la Calculadora de abajo para saber cuántos dólares puedes comprar hoy con tu saldo del banco.',
+      ]"
+    />
+
+    <!-- Smart USD Replenishment & Devaluation Alerts -->
+    <SmartAlertsBanner :alerts="alertsData?.alerts ?? []" />
 
     <!-- Error state -->
     <div
@@ -148,27 +157,24 @@ watch(dataVersion, () => {
           </div>
 
           <div class="mt-4 flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="inline-flex items-center rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/25 dark:bg-emerald-500/20 dark:text-emerald-200 dark:hover:bg-emerald-500/30"
-              @click="openIncomeModal({ method: 'USD_CASH' })"
+            <NuxtLink
+              :to="{ path: '/sales/new', query: { method: 'USD_CASH' } }"
+              class="inline-flex min-h-[40px] items-center rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/25 dark:bg-emerald-500/20 dark:text-emerald-200 dark:hover:bg-emerald-500/30"
             >
-              + Ingreso USD
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center rounded-xl bg-lime-400 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
-              @click="openTransferModal({ direction: 'USD_TO_VES' })"
+              + Ingreso $
+            </NuxtLink>
+            <NuxtLink
+              :to="{ path: '/transfers/new', query: { direction: 'USD_TO_VES' } }"
+              class="inline-flex min-h-[40px] items-center rounded-xl bg-lime-400 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
             >
-              Vender USD ($ → Bs)
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center rounded-xl bg-slate-950/25 px-3 py-2 text-xs font-bold text-white transition hover:bg-slate-950/40 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
-              @click="openExpenseModal({ method: 'USD_CASH' })"
+              Vender $ ($ → Bs)
+            </NuxtLink>
+            <NuxtLink
+              :to="{ path: '/cash-out/new', query: { method: 'USD_CASH' } }"
+              class="inline-flex min-h-[40px] items-center rounded-xl bg-slate-950/25 px-3 py-2 text-xs font-bold text-white transition hover:bg-slate-950/40 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               − Egreso
-            </button>
+            </NuxtLink>
           </div>
         </div>
 
@@ -179,7 +185,7 @@ watch(dataVersion, () => {
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0">
               <p class="text-xs font-semibold uppercase tracking-wider text-slate-300 dark:text-slate-400">
-                Saldo en Banco (Bs.D)
+                Banco en Bolívares (Bs)
               </p>
               <p class="mt-2 break-words text-3xl font-extrabold tracking-tight sm:text-4xl">
                 {{ formatVes(data.bankBalanceVes) }}
@@ -195,20 +201,18 @@ watch(dataVersion, () => {
           </div>
 
           <div class="mt-4 flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="inline-flex items-center rounded-xl bg-white/10 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/20"
-              @click="openIncomeModal({ method: 'VES_BANK' })"
+            <NuxtLink
+              :to="{ path: '/sales/new', query: { method: 'VES_BANK' } }"
+              class="inline-flex min-h-[40px] items-center rounded-xl bg-white/10 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/20"
             >
-              + Ingreso Bs.D
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
-              @click="openTransferModal({ direction: 'VES_TO_USD' })"
+              + Ingreso Bs
+            </NuxtLink>
+            <NuxtLink
+              :to="{ path: '/transfers/new', query: { direction: 'VES_TO_USD' } }"
+              class="inline-flex min-h-[40px] items-center rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
             >
-              Transferir (Bs → $) →
-            </button>
+              Comprar $ (Bs → $) →
+            </NuxtLink>
           </div>
         </div>
       </div>
@@ -263,10 +267,12 @@ watch(dataVersion, () => {
         ref="historyPanelRef"
         title="Últimos Movimientos"
         :default-page-size="10"
+        :show-movements-link="true"
         :show-calendar-link="true"
         :compact-filters-default="true"
         :customers="customersData?.items ?? []"
         :exchange-rates="ratesData?.items ?? []"
+        :categories="categoriesData?.items ?? []"
         @mutated="refreshAll()"
       />
     </template>

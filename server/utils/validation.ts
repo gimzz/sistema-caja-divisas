@@ -67,16 +67,19 @@ export const createSaleSchema = z
     customerNotes: optionalTrimmedString(500),
     appliedRateId: optionalUuidSchema,
     description: optionalTrimmedString(500),
+    categoryName: optionalTrimmedString(80),
     banknotes: z.array(banknoteInputSchema).default([]),
     createdAt: optionalIsoDateSchema,
   })
   .superRefine((data, ctx) => {
-    const needsCustomer = data.transactionType === 'SALE' || data.banknotes.length > 0
+    const lowerCat = (data.categoryName ?? '').toLowerCase()
+    const isCapitalBase = lowerCat.includes('capital') || lowerCat.includes('base')
+    const needsCustomer = data.transactionType === 'SALE' && !isCapitalBase
     if (needsCustomer && !data.customerId && !data.customerFullName) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['customerFullName'],
-        message: 'Debes seleccionar un cliente existente o ingresar el nombre del cliente.',
+        message: 'Escribe o selecciona el nombre del cliente para saber quién te dio el billete.',
       })
     }
 
@@ -125,35 +128,39 @@ export const createSaleSchema = z
     }
 
     if (data.amountUsd > 0) {
-      if (data.transactionType === 'SALE' && data.banknotes.length === 0) {
+      const lowerCat2 = (data.categoryName ?? '').toLowerCase()
+      const requiresExactSerials =
+        data.transactionType === 'SALE' || lowerCat2.includes('capital') || lowerCat2.includes('base')
+
+      if (requiresExactSerials && data.banknotes.length === 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['banknotes'],
-          message: 'Debes registrar al menos un billete con su número de serial.',
+          message: 'Debes anotar el serial de cada billete en dólares ($) para que quede guardado en Seriales.',
         })
       }
 
       if (data.banknotes.length > 0) {
         const sum = data.banknotes.reduce((acc, item) => acc + item.denomination, 0)
         if (
-          data.transactionType === 'SALE' &&
+          requiresExactSerials &&
           Math.round(sum * 100) !== Math.round(data.amountUsd * 100)
         ) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ['banknotes'],
-            message: `La suma de los billetes ($${sum}) debe coincidir con el monto en USD ($${data.amountUsd}).`,
+            message: `Los billetes anotados suman $${sum.toFixed(2)}, pero el monto es $${data.amountUsd.toFixed(2)}.`,
           })
         }
 
         if (
-          data.transactionType === 'INCOME' &&
+          !requiresExactSerials &&
           Math.round(sum * 100) > Math.round(data.amountUsd * 100)
         ) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ['banknotes'],
-            message: `La suma de los billetes ($${sum}) no puede superar el monto en USD ($${data.amountUsd}).`,
+            message: `La suma de los billetes ($${sum.toFixed(2)}) no puede superar el monto en USD ($${data.amountUsd.toFixed(2)}).`,
           })
         }
 
@@ -162,7 +169,7 @@ export const createSaleSchema = z
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ['banknotes'],
-            message: 'Existen números de serial repetidos en la lista de billetes.',
+            message: 'Anotaste dos veces el mismo serial en la lista de billetes.',
           })
         }
       }
@@ -306,6 +313,7 @@ export const createCashOutSchema = z
     customerId: optionalUuidSchema,
     counterpartyFullName: optionalTrimmedString(150),
     description: z.string().trim().min(2, 'Indica el motivo o descripción de la salida.').max(500),
+    categoryName: optionalTrimmedString(80),
     spentBanknoteIds: z.array(z.string().uuid()).default([]),
     changeUsd: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
     changeBanknotes: z.array(banknoteInputSchema).optional().default([]),
@@ -488,6 +496,7 @@ export const transactionsQuerySchema = z.object({
     ])
     .default('ALL'),
   paymentMethod: z.enum(['ALL', 'USD_CASH', 'VES_BANK', 'MIXED']).default('ALL'),
+  category: z.string().trim().max(80).optional().default(''),
   q: z.string().trim().max(120).optional().default(''),
 })
 
@@ -495,3 +504,106 @@ export type CreateSalePayload = z.infer<typeof createSaleSchema>
 export type CreateCashOutPayload = z.infer<typeof createCashOutSchema>
 export type CreateUsdPurchasePayload = z.infer<typeof createUsdPurchaseSchema>
 export type CreateUsdSalePayload = z.infer<typeof createUsdSaleSchema>
+
+export const createCategorySchema = z.object({
+  kind: z.enum(['INCOME', 'EXPENSE']),
+  name: z
+    .string()
+    .trim()
+    .min(2, 'El nombre de la categoría debe tener al menos 2 caracteres.')
+    .max(80, 'El nombre no puede superar 80 caracteres.'),
+})
+
+export const createCreditSchema = z
+  .object({
+    currency: z.enum(['USD', 'VES']),
+    principalAmount: z.coerce
+      .number()
+      .positive('El monto del fiado debe ser mayor a 0.')
+      .multipleOf(0.01),
+    initialRate: z.coerce
+      .number()
+      .positive('La tasa de referencia del día debe ser mayor a 0.'),
+    referenceCurrencyCode: z.enum(['USDT', 'EUR', 'CUSTOM']).default('USDT'),
+    paymentPlan: z.enum(['SINGLE', 'INSTALLMENTS']).default('SINGLE'),
+    installmentCount: z.coerce.number().int().min(1).max(60).default(1),
+    frequencyDays: z.coerce
+      .number()
+      .int()
+      .refine((v) => [0, 7, 15, 30].includes(v), {
+        message: 'Frecuencia inválida (usa Semanal, Quincenal o Mensual).',
+      })
+      .default(0),
+    issuedAt: optionalIsoDateSchema,
+    firstDueDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha de vencimiento inválida (YYYY-MM-DD).'),
+    customerId: optionalUuidSchema,
+    customerFullName: optionalTrimmedString(150),
+    customerPhone: optionalTrimmedString(40),
+    reason: z.string().trim().min(2, 'Indica el motivo o concepto del fiado.').max(500),
+    notes: optionalTrimmedString(500),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.customerId && !data.customerFullName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['customerFullName'],
+        message: 'Debes indicar a quién le fiaste (selecciona o escribe el nombre).',
+      })
+    }
+    if (data.paymentPlan === 'INSTALLMENTS') {
+      if (data.installmentCount < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['installmentCount'],
+          message: 'Un plan por cuotas debe tener al menos 2 cuotas.',
+        })
+      }
+      if (![7, 15, 30].includes(data.frequencyDays)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['frequencyDays'],
+          message: 'Selecciona frecuencia Semanal, Quincenal o Mensual.',
+        })
+      }
+    }
+  })
+
+export const registerCreditPaymentSchema = z
+  .object({
+    paymentMethod: z.enum(['USD_CASH', 'VES_BANK']),
+    amountCreditCurrency: z.coerce
+      .number()
+      .positive('El monto del abono debe ser mayor a 0.')
+      .multipleOf(0.01),
+    appliedRate: z.coerce.number().positive('La tasa del día debe ser mayor a 0.'),
+    rateSource: z.enum(['USDT', 'EUR', 'CUSTOM']).default('USDT'),
+    installmentId: optionalUuidSchema,
+    banknotes: z.array(banknoteInputSchema).optional().default([]),
+    notes: optionalTrimmedString(500),
+    paidAt: optionalIsoDateSchema,
+  })
+  .superRefine((data, ctx) => {
+    if (data.paymentMethod !== 'USD_CASH' && data.banknotes.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['banknotes'],
+        message: 'Solo se adjuntan seriales cuando el abono entra en Efectivo USD.',
+      })
+    }
+    if (data.banknotes.length > 0) {
+      const uniqueSerials = new Set(data.banknotes.map((b) => b.serialNumber))
+      if (uniqueSerials.size !== data.banknotes.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['banknotes'],
+          message: 'Existen números de serial duplicados en los billetes del abono.',
+        })
+      }
+    }
+  })
+
+export type CreateCreditPayload = z.infer<typeof createCreditSchema>
+export type RegisterCreditPaymentPayload = z.infer<typeof registerCreditPaymentSchema>

@@ -1,6 +1,17 @@
-import type { CurrencyCode, PaymentMethod } from '~/types/database'
+import type {
+  CreditDetailDto,
+  CreditInstallmentDto,
+  CurrencyCode,
+  PaymentMethod,
+} from '~/types/database'
 
-export type ActiveOperationModal = 'income' | 'expense' | 'transfer' | null
+export type ActiveOperationModal =
+  | 'income'
+  | 'expense'
+  | 'transfer'
+  | 'credit'
+  | 'creditPayment'
+  | null
 export type TransferDirection = 'VES_TO_USD' | 'USD_TO_VES'
 
 export interface OperationModalPreset {
@@ -9,6 +20,8 @@ export interface OperationModalPreset {
   direction?: TransferDirection
   currency?: CurrencyCode
   rate?: number
+  credit?: CreditDetailDto
+  installment?: CreditInstallmentDto | null
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -32,6 +45,19 @@ export function useOperationModals() {
   function openTransferModal(preset: OperationModalPreset = {}) {
     modalPreset.value = { ...preset }
     activeModal.value = 'transfer'
+  }
+
+  function openCreditModal(preset: OperationModalPreset = {}) {
+    modalPreset.value = { ...preset }
+    activeModal.value = 'credit'
+  }
+
+  function openCreditPaymentModal(
+    credit: CreditDetailDto,
+    installment: CreditInstallmentDto | null = null,
+  ) {
+    modalPreset.value = { credit, installment }
+    activeModal.value = 'creditPayment'
   }
 
   function closeOperationModal() {
@@ -61,6 +87,8 @@ export function useOperationModals() {
     openIncomeModal,
     openExpenseModal,
     openTransferModal,
+    openCreditModal,
+    openCreditPaymentModal,
     closeOperationModal,
     notifyDataMutated,
     showToast,

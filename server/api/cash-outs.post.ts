@@ -36,6 +36,7 @@ export default defineEventHandler(async (event) => {
       denomination: item.denomination,
     })),
     p_counterparty_full_name: payload.counterpartyFullName ?? null,
+    p_category_name: payload.categoryName ?? null,
   })
 
   if (error) {

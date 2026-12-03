@@ -39,6 +39,7 @@ export default defineEventHandler(async (event) => {
     p_change_banknote_ids: payload.changeBanknoteIds,
     p_transaction_type: payload.transactionType,
     p_created_at: payload.createdAt ?? null,
+    p_category_name: payload.categoryName ?? null,
   })
 
   if (error) {

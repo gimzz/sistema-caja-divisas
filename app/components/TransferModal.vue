@@ -540,7 +540,7 @@ async function handleSubmit() {
       @click.self="!isSubmitting && closeOperationModal()"
     >
       <div
-        class="flex max-h-[94dvh] min-h-[84dvh] w-full max-w-none flex-col overflow-hidden rounded-t-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#0d131c] sm:min-h-0 sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-3xl lg:max-w-3xl"
+        class="flex max-h-[96dvh] min-h-[88dvh] w-full max-w-none flex-col overflow-hidden rounded-t-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#0d131c] sm:min-h-0 sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-3xl lg:max-w-3xl"
       >
         <!-- Sticky Spacious Header -->
         <div
@@ -576,7 +576,7 @@ async function handleSubmit() {
         <!-- Scrollable Modal Body -->
         <form
           id="transfer-modal-form"
-          class="flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:space-y-5 sm:px-7 sm:py-5"
+          class="flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-5 sm:px-7 sm:py-6"
           @submit.prevent="handleSubmit"
         >
           <!-- 1. Direction Switcher -->

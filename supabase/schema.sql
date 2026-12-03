@@ -58,6 +58,9 @@ ALTER TABLE public.transactions
 ALTER TABLE public.transactions
   ADD COLUMN IF NOT EXISTS change_ves NUMERIC(14, 2) NOT NULL DEFAULT 0.00;
 
+ALTER TABLE public.transactions
+  ADD COLUMN IF NOT EXISTS category_name VARCHAR(80) NULL;
+
 -- Drop old type constraint first, migrate legacy rows into INCOME, then enforce unified constraint
 ALTER TABLE public.transactions
   DROP CONSTRAINT IF EXISTS chk_transactions_type;
@@ -113,6 +116,113 @@ CREATE TABLE IF NOT EXISTS public.banknotes (
 
 ALTER TABLE public.banknotes
   ADD COLUMN IF NOT EXISTS spent_transaction_id UUID NULL REFERENCES public.transactions(id) ON DELETE SET NULL;
+
+-- Categories for Income & Expense classification
+CREATE TABLE IF NOT EXISTS public.categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  kind VARCHAR(10) NOT NULL,
+  name VARCHAR(80) NOT NULL,
+  is_system BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_categories_kind CHECK (kind IN ('INCOME', 'EXPENSE')),
+  CONSTRAINT chk_categories_name_not_empty CHECK (LENGTH(TRIM(name)) > 0)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_kind_name_lower
+  ON public.categories (kind, LOWER(name));
+
+INSERT INTO public.categories (kind, name, is_system)
+VALUES
+  ('INCOME', 'Venta', TRUE),
+  ('INCOME', 'Ingreso de capital / base', TRUE),
+  ('INCOME', 'Cobro de fiado', TRUE),
+  ('INCOME', 'Otro ingreso', TRUE),
+  ('EXPENSE', 'Salario', TRUE),
+  ('EXPENSE', 'Proveedor / Mercancía', TRUE),
+  ('EXPENSE', 'Gasto operativo', TRUE),
+  ('EXPENSE', 'Servicios', TRUE),
+  ('EXPENSE', 'Retiro de efectivo', TRUE),
+  ('EXPENSE', 'Otro egreso', TRUE)
+ON CONFLICT (kind, LOWER(name)) DO NOTHING;
+
+-- Credits / Fiados (Receivables with Single Payment or Installment Plans)
+CREATE TABLE IF NOT EXISTS public.credits (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_id UUID NOT NULL REFERENCES public.customers(id) ON DELETE RESTRICT,
+  currency VARCHAR(3) NOT NULL,
+  principal_amount NUMERIC(14, 2) NOT NULL,
+  paid_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  reference_currency_code VARCHAR(10) NOT NULL DEFAULT 'USDT',
+  initial_rate NUMERIC(14, 4) NOT NULL,
+  payment_plan VARCHAR(20) NOT NULL DEFAULT 'SINGLE',
+  installment_count INT NOT NULL DEFAULT 1,
+  frequency_days INT NOT NULL DEFAULT 0,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  first_due_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  reason TEXT NOT NULL,
+  notes TEXT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'OPEN',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_credits_currency CHECK (currency IN ('USD', 'VES')),
+  CONSTRAINT chk_credits_principal_positive CHECK (principal_amount > 0),
+  CONSTRAINT chk_credits_paid_non_negative CHECK (paid_amount >= 0),
+  CONSTRAINT chk_credits_ref_currency CHECK (reference_currency_code IN ('USDT', 'EUR', 'CUSTOM')),
+  CONSTRAINT chk_credits_initial_rate_positive CHECK (initial_rate > 0),
+  CONSTRAINT chk_credits_payment_plan CHECK (payment_plan IN ('SINGLE', 'INSTALLMENTS')),
+  CONSTRAINT chk_credits_installment_count CHECK (installment_count >= 1 AND installment_count <= 60),
+  CONSTRAINT chk_credits_frequency_days CHECK (frequency_days IN (0, 7, 15, 30)),
+  CONSTRAINT chk_credits_status CHECK (status IN ('OPEN', 'PARTIAL', 'PAID', 'CANCELLED'))
+);
+
+CREATE TABLE IF NOT EXISTS public.credit_installments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  credit_id UUID NOT NULL REFERENCES public.credits(id) ON DELETE CASCADE,
+  installment_number INT NOT NULL,
+  due_date DATE NOT NULL,
+  expected_amount NUMERIC(14, 2) NOT NULL,
+  paid_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  paid_at TIMESTAMPTZ NULL,
+  applied_rate NUMERIC(14, 4) NULL,
+  CONSTRAINT chk_credit_installments_number CHECK (installment_number >= 1),
+  CONSTRAINT chk_credit_installments_expected_positive CHECK (expected_amount > 0),
+  CONSTRAINT chk_credit_installments_paid_non_negative CHECK (paid_amount >= 0),
+  CONSTRAINT chk_credit_installments_status CHECK (status IN ('PENDING', 'PARTIAL', 'PAID')),
+  CONSTRAINT uq_credit_installments_number UNIQUE (credit_id, installment_number)
+);
+
+CREATE TABLE IF NOT EXISTS public.credit_payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  credit_id UUID NOT NULL REFERENCES public.credits(id) ON DELETE CASCADE,
+  installment_id UUID NULL REFERENCES public.credit_installments(id) ON DELETE SET NULL,
+  transaction_id UUID NULL REFERENCES public.transactions(id) ON DELETE SET NULL,
+  payment_method VARCHAR(20) NOT NULL,
+  amount_credit_currency NUMERIC(14, 2) NOT NULL,
+  amount_usd NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  amount_ves NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  applied_rate NUMERIC(14, 4) NOT NULL,
+  rate_source VARCHAR(10) NOT NULL DEFAULT 'USDT',
+  notes TEXT NULL,
+  paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_credit_payments_method CHECK (payment_method IN ('USD_CASH', 'VES_BANK')),
+  CONSTRAINT chk_credit_payments_amount_positive CHECK (amount_credit_currency > 0),
+  CONSTRAINT chk_credit_payments_rate_positive CHECK (applied_rate > 0),
+  CONSTRAINT chk_credit_payments_rate_source CHECK (rate_source IN ('USDT', 'EUR', 'CUSTOM'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_credits_customer_status
+  ON public.credits (customer_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_credits_status_issued
+  ON public.credits (status, issued_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_credit_installments_credit_due
+  ON public.credit_installments (credit_id, due_date ASC);
+
+CREATE INDEX IF NOT EXISTS idx_credit_payments_credit_paid
+  ON public.credit_payments (credit_id, paid_at ASC);
 
 -- ============================================================================
 -- 3. Indexes
@@ -329,7 +439,9 @@ BEGIN
         'sp_update_transaction',
         'sp_delete_transaction',
         'sp_update_banknote',
-        'sp_delete_banknote'
+        'sp_delete_banknote',
+        'sp_create_credit',
+        'sp_register_credit_payment'
       )
   LOOP
     EXECUTE 'DROP FUNCTION IF EXISTS ' || v_func.proc_signature || ' CASCADE';
@@ -352,7 +464,8 @@ CREATE OR REPLACE FUNCTION public.sp_register_sale(
   p_change_ves NUMERIC(14, 2) DEFAULT 0.00,
   p_change_banknote_ids UUID[] DEFAULT ARRAY[]::UUID[],
   p_transaction_type VARCHAR DEFAULT 'SALE',
-  p_created_at TIMESTAMPTZ DEFAULT NULL
+  p_created_at TIMESTAMPTZ DEFAULT NULL,
+  p_category_name VARCHAR DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -361,6 +474,9 @@ SET search_path = public
 AS $$
 DECLARE
   v_customer_id UUID;
+  v_note_customer_id UUID;
+  v_system_origin_name VARCHAR(150);
+  v_is_capital_base BOOLEAN := FALSE;
   v_transaction_id UUID;
   v_tx_timestamp TIMESTAMPTZ := COALESCE(p_created_at, NOW());
   v_banknotes_count INT := 0;
@@ -416,6 +532,8 @@ BEGIN
   END IF;
 
   v_banknotes_count := jsonb_array_length(p_banknotes);
+  v_is_capital_base := LOWER(COALESCE(p_category_name, '')) LIKE '%capital%'
+                    OR LOWER(COALESCE(p_category_name, '')) LIKE '%base%';
 
   IF p_customer_id IS NOT NULL THEN
     SELECT id INTO v_customer_id
@@ -429,12 +547,12 @@ BEGIN
     INSERT INTO public.customers (full_name, phone, notes)
     VALUES (TRIM(p_customer_full_name), NULLIF(TRIM(p_customer_phone), ''), NULLIF(TRIM(p_customer_notes), ''))
     RETURNING id INTO v_customer_id;
-  ELSIF p_transaction_type = 'SALE' OR v_banknotes_count > 0 THEN
-    RAISE EXCEPTION 'A customer is required to register a sale or trace USD banknotes';
+  ELSIF p_transaction_type = 'SALE' THEN
+    RAISE EXCEPTION 'A customer is required to register a sale';
   END IF;
 
   IF p_amount_usd > 0 THEN
-    IF p_transaction_type = 'SALE' AND v_banknotes_count = 0 THEN
+    IF (p_transaction_type = 'SALE' OR v_is_capital_base) AND v_banknotes_count = 0 THEN
       RAISE EXCEPTION 'At least one banknote serial is required when amount_usd > 0';
     END IF;
 
@@ -461,17 +579,33 @@ BEGIN
         RAISE EXCEPTION 'Duplicate banknote serial numbers detected in the same sale';
       END IF;
 
-      IF p_transaction_type = 'SALE' AND v_banknotes_sum <> p_amount_usd THEN
+      IF (p_transaction_type = 'SALE' OR v_is_capital_base) AND v_banknotes_sum <> p_amount_usd THEN
         RAISE EXCEPTION 'Sum of banknote denominations (%) does not match amount_usd (%)', v_banknotes_sum, p_amount_usd;
       END IF;
 
-      IF p_transaction_type = 'INCOME' AND v_banknotes_sum > p_amount_usd THEN
+      IF p_transaction_type = 'INCOME' AND NOT v_is_capital_base AND v_banknotes_sum > p_amount_usd THEN
         RAISE EXCEPTION 'Sum of banknote denominations (%) exceeds amount_usd (%)', v_banknotes_sum, p_amount_usd;
       END IF;
     END IF;
   ELSE
     IF v_banknotes_count > 0 THEN
       RAISE EXCEPTION 'Banknotes cannot be attached to a transaction with amount_usd = 0';
+    END IF;
+  END IF;
+
+  -- Resolve banknote traceability origin when no customer was provided (e.g. Capital / Base de Caja)
+  v_note_customer_id := v_customer_id;
+  IF v_banknotes_count > 0 AND v_note_customer_id IS NULL THEN
+    v_system_origin_name := CASE WHEN v_is_capital_base THEN 'Capital / Base de Caja' ELSE 'Ingreso Directo a Caja' END;
+    SELECT id INTO v_note_customer_id
+    FROM public.customers
+    WHERE LOWER(full_name) = LOWER(v_system_origin_name)
+    LIMIT 1;
+
+    IF v_note_customer_id IS NULL THEN
+      INSERT INTO public.customers (full_name, notes)
+      VALUES (v_system_origin_name, 'Origen automático para billetes USD ingresados sin cliente')
+      RETURNING id INTO v_note_customer_id;
     END IF;
   END IF;
 
@@ -501,6 +635,7 @@ BEGIN
     change_ves,
     applied_rate_id,
     description,
+    category_name,
     created_at
   )
   VALUES (
@@ -513,6 +648,7 @@ BEGIN
     p_change_ves,
     p_applied_rate_id,
     NULLIF(TRIM(p_description), ''),
+    NULLIF(TRIM(p_category_name), ''),
     v_tx_timestamp
   )
   RETURNING id INTO v_transaction_id;
@@ -528,7 +664,7 @@ BEGIN
     )
     SELECT
       v_transaction_id,
-      v_customer_id,
+      v_note_customer_id,
       UPPER(TRIM(b.serial_number)),
       b.denomination,
       'IN_HAND',
@@ -1000,7 +1136,7 @@ BEGIN
     )
     SELECT
       v_transaction_id,
-      v_customer_id,
+      v_note_customer_id,
       UPPER(TRIM(b.serial_number)),
       b.denomination,
       'IN_HAND',
@@ -1038,7 +1174,8 @@ CREATE OR REPLACE FUNCTION public.sp_register_cash_out(
   p_created_at TIMESTAMPTZ DEFAULT NULL,
   p_change_usd NUMERIC(14, 2) DEFAULT 0.00,
   p_change_banknotes JSONB DEFAULT '[]'::JSONB,
-  p_counterparty_full_name VARCHAR DEFAULT NULL
+  p_counterparty_full_name VARCHAR DEFAULT NULL,
+  p_category_name VARCHAR DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -1215,6 +1352,7 @@ BEGIN
     change_usd,
     change_ves,
     description,
+    category_name,
     created_at
   )
   VALUES (
@@ -1226,6 +1364,7 @@ BEGIN
     v_expected_change_usd,
     0.00,
     TRIM(p_description),
+    NULLIF(TRIM(p_category_name), ''),
     v_tx_timestamp
   )
   RETURNING id INTO v_transaction_id;
@@ -1531,6 +1670,469 @@ BEGIN
 END;
 $$;
 
+-- 6.9 sp_create_credit (Fiado with Single Payment or Exact Installment Schedule)
+CREATE OR REPLACE FUNCTION public.sp_create_credit(
+  p_currency VARCHAR,
+  p_principal_amount NUMERIC(14, 2),
+  p_initial_rate NUMERIC(14, 4),
+  p_reference_currency_code VARCHAR DEFAULT 'USDT',
+  p_payment_plan VARCHAR DEFAULT 'SINGLE',
+  p_installment_count INT DEFAULT 1,
+  p_frequency_days INT DEFAULT 0,
+  p_issued_at TIMESTAMPTZ DEFAULT NULL,
+  p_first_due_date DATE DEFAULT NULL,
+  p_customer_id UUID DEFAULT NULL,
+  p_customer_full_name VARCHAR DEFAULT NULL,
+  p_customer_phone VARCHAR DEFAULT NULL,
+  p_reason TEXT DEFAULT NULL,
+  p_notes TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_customer_id UUID;
+  v_credit_id UUID;
+  v_issued_at TIMESTAMPTZ := COALESCE(p_issued_at, NOW());
+  v_first_due DATE := COALESCE(p_first_due_date, (COALESCE(p_issued_at, NOW()) AT TIME ZONE 'UTC')::DATE);
+  v_count INT;
+  v_freq INT;
+  v_base_amount NUMERIC(14, 2);
+  v_remainder NUMERIC(14, 2);
+  v_idx INT;
+  v_due DATE;
+  v_inst_amount NUMERIC(14, 2);
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF p_currency NOT IN ('USD', 'VES') THEN
+    RAISE EXCEPTION 'Invalid credit currency: %', p_currency;
+  END IF;
+
+  IF p_principal_amount IS NULL OR p_principal_amount <= 0 THEN
+    RAISE EXCEPTION 'principal_amount must be greater than 0';
+  END IF;
+
+  IF p_initial_rate IS NULL OR p_initial_rate <= 0 THEN
+    RAISE EXCEPTION 'initial_rate must be greater than 0';
+  END IF;
+
+  IF p_reference_currency_code NOT IN ('USDT', 'EUR', 'CUSTOM') THEN
+    RAISE EXCEPTION 'Invalid reference_currency_code: %', p_reference_currency_code;
+  END IF;
+
+  IF p_payment_plan NOT IN ('SINGLE', 'INSTALLMENTS') THEN
+    RAISE EXCEPTION 'Invalid payment_plan: %', p_payment_plan;
+  END IF;
+
+  IF p_reason IS NULL OR LENGTH(TRIM(p_reason)) = 0 THEN
+    RAISE EXCEPTION 'A reason is required to register a credit';
+  END IF;
+
+  IF p_payment_plan = 'SINGLE' THEN
+    v_count := 1;
+    v_freq := 0;
+  ELSE
+    v_count := GREATEST(COALESCE(p_installment_count, 2), 2);
+    IF v_count > 60 THEN
+      RAISE EXCEPTION 'installment_count cannot exceed 60';
+    END IF;
+    v_freq := COALESCE(p_frequency_days, 15);
+    IF v_freq NOT IN (7, 15, 30) THEN
+      RAISE EXCEPTION 'Invalid frequency_days for installments: %', v_freq;
+    END IF;
+  END IF;
+
+  -- Resolve or create customer
+  IF p_customer_id IS NOT NULL THEN
+    SELECT id INTO v_customer_id FROM public.customers WHERE id = p_customer_id;
+    IF v_customer_id IS NULL THEN
+      RAISE EXCEPTION 'Customer not found for id %', p_customer_id;
+    END IF;
+  ELSIF p_customer_full_name IS NOT NULL AND LENGTH(TRIM(p_customer_full_name)) > 0 THEN
+    INSERT INTO public.customers (full_name, phone)
+    VALUES (TRIM(p_customer_full_name), NULLIF(TRIM(p_customer_phone), ''))
+    RETURNING id INTO v_customer_id;
+  ELSE
+    RAISE EXCEPTION 'A customer is required to register a credit';
+  END IF;
+
+  INSERT INTO public.credits (
+    customer_id,
+    currency,
+    principal_amount,
+    paid_amount,
+    reference_currency_code,
+    initial_rate,
+    payment_plan,
+    installment_count,
+    frequency_days,
+    issued_at,
+    first_due_date,
+    reason,
+    notes,
+    status
+  )
+  VALUES (
+    v_customer_id,
+    p_currency,
+    p_principal_amount,
+    0.00,
+    p_reference_currency_code,
+    p_initial_rate,
+    p_payment_plan,
+    v_count,
+    v_freq,
+    v_issued_at,
+    v_first_due,
+    TRIM(p_reason),
+    NULLIF(TRIM(p_notes), ''),
+    'OPEN'
+  )
+  RETURNING id INTO v_credit_id;
+
+  -- Exact cent distribution across installments
+  v_base_amount := FLOOR((p_principal_amount * 100.0) / v_count) / 100.0;
+  v_remainder := (p_principal_amount - (v_base_amount * v_count))::NUMERIC(14, 2);
+
+  FOR v_idx IN 1..v_count LOOP
+    v_due := v_first_due + ((v_idx - 1) * v_freq);
+    v_inst_amount := CASE WHEN v_idx = v_count THEN (v_base_amount + v_remainder)::NUMERIC(14, 2) ELSE v_base_amount END;
+
+    INSERT INTO public.credit_installments (
+      credit_id,
+      installment_number,
+      due_date,
+      expected_amount,
+      paid_amount,
+      status
+    )
+    VALUES (
+      v_credit_id,
+      v_idx,
+      v_due,
+      v_inst_amount,
+      0.00,
+      'PENDING'
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'credit_id', v_credit_id,
+    'customer_id', v_customer_id,
+    'currency', p_currency,
+    'principal_amount', p_principal_amount,
+    'installment_count', v_count,
+    'initial_rate', p_initial_rate,
+    'first_due_date', v_first_due,
+    'issued_at', v_issued_at
+  );
+END;
+$$;
+
+-- 6.10 sp_register_credit_payment (Records real cash/bank inflow + updates installments & debt)
+CREATE OR REPLACE FUNCTION public.sp_register_credit_payment(
+  p_credit_id UUID,
+  p_payment_method VARCHAR,
+  p_amount_credit_currency NUMERIC(14, 2),
+  p_applied_rate NUMERIC(14, 4),
+  p_rate_source VARCHAR DEFAULT 'USDT',
+  p_installment_id UUID DEFAULT NULL,
+  p_banknotes JSONB DEFAULT '[]'::JSONB,
+  p_notes TEXT DEFAULT NULL,
+  p_paid_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_credit public.credits%ROWTYPE;
+  v_customer_name VARCHAR(150);
+  v_tx_timestamp TIMESTAMPTZ := COALESCE(p_paid_at, NOW());
+  v_remaining_debt NUMERIC(14, 2);
+  v_amount_usd NUMERIC(14, 2) := 0.00;
+  v_amount_ves NUMERIC(14, 2) := 0.00;
+  v_applied_rate_id UUID := NULL;
+  v_transaction_id UUID;
+  v_payment_id UUID;
+  v_banknotes_count INT := 0;
+  v_banknotes_sum NUMERIC(14, 2) := 0.00;
+  v_distinct_serials INT := 0;
+  v_left_to_apply NUMERIC(14, 2);
+  v_inst RECORD;
+  v_inst_needed NUMERIC(14, 2);
+  v_inst_apply NUMERIC(14, 2);
+  v_new_paid NUMERIC(14, 2);
+  v_new_status VARCHAR(20);
+  v_tx_description TEXT;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF p_payment_method NOT IN ('USD_CASH', 'VES_BANK') THEN
+    RAISE EXCEPTION 'Invalid payment_method for credit payment: %', p_payment_method;
+  END IF;
+
+  IF p_amount_credit_currency IS NULL OR p_amount_credit_currency <= 0 THEN
+    RAISE EXCEPTION 'Payment amount must be greater than 0';
+  END IF;
+
+  IF p_applied_rate IS NULL OR p_applied_rate <= 0 THEN
+    RAISE EXCEPTION 'applied_rate must be greater than 0';
+  END IF;
+
+  IF p_rate_source NOT IN ('USDT', 'EUR', 'CUSTOM') THEN
+    RAISE EXCEPTION 'Invalid rate_source: %', p_rate_source;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('credit_payment_' || p_credit_id::TEXT));
+
+  SELECT * INTO v_credit FROM public.credits WHERE id = p_credit_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Credit record not found';
+  END IF;
+
+  IF v_credit.status = 'PAID' OR v_credit.status = 'CANCELLED' THEN
+    RAISE EXCEPTION 'This credit is already settled or cancelled';
+  END IF;
+
+  v_remaining_debt := (v_credit.principal_amount - v_credit.paid_amount)::NUMERIC(14, 2);
+  IF p_amount_credit_currency > v_remaining_debt + 0.01 THEN
+    RAISE EXCEPTION 'Payment amount (%) exceeds remaining debt (%)', p_amount_credit_currency, v_remaining_debt;
+  END IF;
+
+  -- Compute actual cash/bank amount received in USD or VES
+  IF p_payment_method = 'USD_CASH' THEN
+    IF v_credit.currency = 'USD' THEN
+      v_amount_usd := p_amount_credit_currency;
+    ELSE
+      v_amount_usd := ROUND((p_amount_credit_currency / p_applied_rate)::NUMERIC, 2);
+    END IF;
+    v_amount_ves := 0.00;
+  ELSE
+    IF v_credit.currency = 'VES' THEN
+      v_amount_ves := p_amount_credit_currency;
+    ELSE
+      v_amount_ves := ROUND((p_amount_credit_currency * p_applied_rate)::NUMERIC, 2);
+    END IF;
+    v_amount_usd := 0.00;
+  END IF;
+
+  IF p_banknotes IS NULL THEN
+    p_banknotes := '[]'::JSONB;
+  END IF;
+  v_banknotes_count := jsonb_array_length(p_banknotes);
+
+  IF v_banknotes_count > 0 THEN
+    IF p_payment_method <> 'USD_CASH' THEN
+      RAISE EXCEPTION 'Banknotes can only be attached when payment_method is USD_CASH';
+    END IF;
+
+    SELECT
+      COALESCE(SUM(b.denomination), 0)::NUMERIC(14, 2),
+      COUNT(DISTINCT UPPER(TRIM(b.serial_number)))
+    INTO v_banknotes_sum, v_distinct_serials
+    FROM jsonb_to_recordset(p_banknotes) AS b(serial_number TEXT, denomination INT);
+
+    IF v_distinct_serials <> v_banknotes_count THEN
+      RAISE EXCEPTION 'Duplicate banknote serial numbers detected in credit payment';
+    END IF;
+
+    IF v_banknotes_sum > v_amount_usd THEN
+      RAISE EXCEPTION 'Sum of banknotes (%) exceeds amount_usd (%)', v_banknotes_sum, v_amount_usd;
+    END IF;
+  END IF;
+
+  -- Record or link exchange rate if USDT or EUR
+  IF p_rate_source IN ('USDT', 'EUR') THEN
+    SELECT id INTO v_applied_rate_id
+    FROM public.exchange_rates
+    WHERE currency_code = p_rate_source
+      AND rate_value = p_applied_rate
+    ORDER BY recorded_at DESC
+    LIMIT 1;
+
+    IF v_applied_rate_id IS NULL THEN
+      INSERT INTO public.exchange_rates (currency_code, rate_value, recorded_at)
+      VALUES (p_rate_source, p_applied_rate, v_tx_timestamp)
+      RETURNING id INTO v_applied_rate_id;
+    END IF;
+  END IF;
+
+  SELECT full_name INTO v_customer_name FROM public.customers WHERE id = v_credit.customer_id;
+
+  v_tx_description := 'Cobro fiado: ' || v_credit.reason ||
+    CASE WHEN p_notes IS NOT NULL AND LENGTH(TRIM(p_notes)) > 0 THEN ' · ' || TRIM(p_notes) ELSE '' END;
+
+  -- Insert real INCOME transaction so Cash USD / Bank Bs.D updates immediately
+  INSERT INTO public.transactions (
+    customer_id,
+    transaction_type,
+    payment_method,
+    amount_usd,
+    amount_ves,
+    change_usd,
+    change_ves,
+    applied_rate_id,
+    description,
+    category_name,
+    created_at
+  )
+  VALUES (
+    v_credit.customer_id,
+    'INCOME',
+    p_payment_method,
+    v_amount_usd,
+    v_amount_ves,
+    0.00,
+    0.00,
+    v_applied_rate_id,
+    v_tx_description,
+    'Cobro de fiado',
+    v_tx_timestamp
+  )
+  RETURNING id INTO v_transaction_id;
+
+  -- Insert tracked USD banknotes if provided
+  IF v_banknotes_count > 0 THEN
+    INSERT INTO public.banknotes (
+      transaction_id,
+      customer_id,
+      serial_number,
+      denomination,
+      status,
+      received_at
+    )
+    SELECT
+      v_transaction_id,
+      v_credit.customer_id,
+      UPPER(TRIM(b.serial_number)),
+      b.denomination,
+      'IN_HAND',
+      v_tx_timestamp
+    FROM jsonb_to_recordset(p_banknotes) AS b(serial_number TEXT, denomination INT);
+  END IF;
+
+  -- Record credit payment ledger entry
+  INSERT INTO public.credit_payments (
+    credit_id,
+    installment_id,
+    transaction_id,
+    payment_method,
+    amount_credit_currency,
+    amount_usd,
+    amount_ves,
+    applied_rate,
+    rate_source,
+    notes,
+    paid_at
+  )
+  VALUES (
+    p_credit_id,
+    p_installment_id,
+    v_transaction_id,
+    p_payment_method,
+    p_amount_credit_currency,
+    v_amount_usd,
+    v_amount_ves,
+    p_applied_rate,
+    p_rate_source,
+    NULLIF(TRIM(p_notes), ''),
+    v_tx_timestamp
+  )
+  RETURNING id INTO v_payment_id;
+
+  -- Apply payment across target installment first (if specified), then FIFO unpaid installments
+  v_left_to_apply := p_amount_credit_currency;
+
+  IF p_installment_id IS NOT NULL THEN
+    SELECT * INTO v_inst
+    FROM public.credit_installments
+    WHERE id = p_installment_id AND credit_id = p_credit_id AND status <> 'PAID';
+
+    IF FOUND AND v_left_to_apply > 0 THEN
+      v_inst_needed := GREATEST(v_inst.expected_amount - v_inst.paid_amount, 0.00);
+      v_inst_apply := LEAST(v_left_to_apply, v_inst_needed);
+      v_new_paid := (v_inst.paid_amount + v_inst_apply)::NUMERIC(14, 2);
+      v_new_status := CASE WHEN v_new_paid >= v_inst.expected_amount - 0.009 THEN 'PAID' ELSE 'PARTIAL' END;
+
+      UPDATE public.credit_installments
+      SET
+        paid_amount = v_new_paid,
+        status = v_new_status,
+        paid_at = v_tx_timestamp,
+        applied_rate = p_applied_rate
+      WHERE id = v_inst.id;
+
+      v_left_to_apply := (v_left_to_apply - v_inst_apply)::NUMERIC(14, 2);
+    END IF;
+  END IF;
+
+  FOR v_inst IN
+    SELECT *
+    FROM public.credit_installments
+    WHERE credit_id = p_credit_id
+      AND status <> 'PAID'
+      AND (p_installment_id IS NULL OR id <> p_installment_id)
+    ORDER BY installment_number ASC
+  LOOP
+    EXIT WHEN v_left_to_apply <= 0;
+    v_inst_needed := GREATEST(v_inst.expected_amount - v_inst.paid_amount, 0.00);
+    v_inst_apply := LEAST(v_left_to_apply, v_inst_needed);
+    v_new_paid := (v_inst.paid_amount + v_inst_apply)::NUMERIC(14, 2);
+    v_new_status := CASE WHEN v_new_paid >= v_inst.expected_amount - 0.009 THEN 'PAID' ELSE 'PARTIAL' END;
+
+    UPDATE public.credit_installments
+    SET
+      paid_amount = v_new_paid,
+      status = v_new_status,
+      paid_at = v_tx_timestamp,
+      applied_rate = p_applied_rate
+    WHERE id = v_inst.id;
+
+    v_left_to_apply := (v_left_to_apply - v_inst_apply)::NUMERIC(14, 2);
+  END LOOP;
+
+  -- Update credit totals and status
+  v_new_paid := LEAST((v_credit.paid_amount + p_amount_credit_currency)::NUMERIC(14, 2), v_credit.principal_amount);
+  v_new_status := CASE
+    WHEN v_new_paid >= v_credit.principal_amount - 0.009 THEN 'PAID'
+    WHEN v_new_paid > 0 THEN 'PARTIAL'
+    ELSE 'OPEN'
+  END;
+
+  UPDATE public.credits
+  SET
+    paid_amount = v_new_paid,
+    status = v_new_status,
+    updated_at = NOW()
+  WHERE id = p_credit_id;
+
+  RETURN jsonb_build_object(
+    'payment_id', v_payment_id,
+    'credit_id', p_credit_id,
+    'transaction_id', v_transaction_id,
+    'customer_name', v_customer_name,
+    'payment_method', p_payment_method,
+    'amount_credit_currency', p_amount_credit_currency,
+    'amount_usd', v_amount_usd,
+    'amount_ves', v_amount_ves,
+    'applied_rate', p_applied_rate,
+    'new_credit_paid_amount', v_new_paid,
+    'new_credit_status', v_new_status,
+    'banknotes_inserted', v_banknotes_count,
+    'paid_at', v_tx_timestamp
+  );
+END;
+$$;
+
 -- ============================================================================
 -- 7. Row Level Security (RLS) & Permissions
 -- ============================================================================
@@ -1539,11 +2141,19 @@ ALTER TABLE public.customers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.exchange_rates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.banknotes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.credits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.credit_installments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.credit_payments ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "authenticated_all_customers" ON public.customers;
 DROP POLICY IF EXISTS "authenticated_all_exchange_rates" ON public.exchange_rates;
 DROP POLICY IF EXISTS "authenticated_all_transactions" ON public.transactions;
 DROP POLICY IF EXISTS "authenticated_all_banknotes" ON public.banknotes;
+DROP POLICY IF EXISTS "authenticated_all_categories" ON public.categories;
+DROP POLICY IF EXISTS "authenticated_all_credits" ON public.credits;
+DROP POLICY IF EXISTS "authenticated_all_credit_installments" ON public.credit_installments;
+DROP POLICY IF EXISTS "authenticated_all_credit_payments" ON public.credit_payments;
 
 CREATE POLICY "authenticated_all_customers"
   ON public.customers
@@ -1573,33 +2183,73 @@ CREATE POLICY "authenticated_all_banknotes"
   USING (auth.uid() IS NOT NULL)
   WITH CHECK (auth.uid() IS NOT NULL);
 
+CREATE POLICY "authenticated_all_categories"
+  ON public.categories
+  FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
+CREATE POLICY "authenticated_all_credits"
+  ON public.credits
+  FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
+CREATE POLICY "authenticated_all_credit_installments"
+  ON public.credit_installments
+  FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
+CREATE POLICY "authenticated_all_credit_payments"
+  ON public.credit_payments
+  FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
 REVOKE ALL ON public.customers FROM PUBLIC, anon;
 REVOKE ALL ON public.exchange_rates FROM PUBLIC, anon;
 REVOKE ALL ON public.transactions FROM PUBLIC, anon;
 REVOKE ALL ON public.banknotes FROM PUBLIC, anon;
+REVOKE ALL ON public.categories FROM PUBLIC, anon;
+REVOKE ALL ON public.credits FROM PUBLIC, anon;
+REVOKE ALL ON public.credit_installments FROM PUBLIC, anon;
+REVOKE ALL ON public.credit_payments FROM PUBLIC, anon;
 REVOKE ALL ON public.vw_account_summary FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ, VARCHAR) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ, NUMERIC, NUMERIC, UUID[]) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_register_usd_sale(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, UUID[], NUMERIC, NUMERIC, JSONB, BOOLEAN, TIMESTAMPTZ) FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR, VARCHAR) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_update_transaction(UUID, VARCHAR, VARCHAR, NUMERIC, NUMERIC, NUMERIC, NUMERIC, UUID, UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_delete_transaction(UUID) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_update_banknote(UUID, VARCHAR, INT, UUID, VARCHAR, TIMESTAMPTZ) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_delete_banknote(UUID) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_create_credit(VARCHAR, NUMERIC, NUMERIC, VARCHAR, VARCHAR, INT, INT, TIMESTAMPTZ, DATE, UUID, VARCHAR, VARCHAR, TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_credit_payment(UUID, VARCHAR, NUMERIC, NUMERIC, VARCHAR, UUID, JSONB, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customers TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.exchange_rates TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.transactions TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.banknotes TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.categories TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.credits TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.credit_installments TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.credit_payments TO authenticated;
 GRANT SELECT ON public.vw_account_summary TO authenticated;
-GRANT EXECUTE ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ, VARCHAR) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ, NUMERIC, NUMERIC, UUID[]) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_register_usd_sale(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, UUID[], NUMERIC, NUMERIC, JSONB, BOOLEAN, TIMESTAMPTZ) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR, VARCHAR) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_update_transaction(UUID, VARCHAR, VARCHAR, NUMERIC, NUMERIC, NUMERIC, NUMERIC, UUID, UUID, TEXT, TIMESTAMPTZ) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_delete_transaction(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_update_banknote(UUID, VARCHAR, INT, UUID, VARCHAR, TIMESTAMPTZ) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_delete_banknote(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_create_credit(VARCHAR, NUMERIC, NUMERIC, VARCHAR, VARCHAR, INT, INT, TIMESTAMPTZ, DATE, UUID, VARCHAR, VARCHAR, TEXT, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_credit_payment(UUID, VARCHAR, NUMERIC, NUMERIC, VARCHAR, UUID, JSONB, TEXT, TIMESTAMPTZ) TO authenticated;
 
 -- Force PostgREST (Supabase API) to immediately refresh its schema cache
 NOTIFY pgrst, 'reload schema';

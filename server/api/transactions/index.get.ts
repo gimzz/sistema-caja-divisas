@@ -31,6 +31,7 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
     to: normalizeQueryString(rawQuery.to),
     type: normalizeQueryString(rawQuery.type)?.toUpperCase() ?? 'ALL',
     paymentMethod: normalizeQueryString(rawQuery.paymentMethod)?.toUpperCase() ?? 'ALL',
+    category: normalizeQueryString(rawQuery.category) ?? '',
     q: normalizeQueryString(rawQuery.q) ?? '',
   })
 
@@ -42,7 +43,7 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
     })
   }
 
-  const { page, pageSize, month, from, to, type, paymentMethod, q } = parsed.data
+  const { page, pageSize, month, from, to, type, paymentMethod, category, q } = parsed.data
   const effectivePageSize = month ? Math.min(parsed.data.limit ?? 1000, 1000) : pageSize
   const effectivePage = month ? 1 : page
   const rangeStart = (effectivePage - 1) * effectivePageSize
@@ -86,10 +87,26 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
     }
   }
 
-  let dbQuery = client
-    .from('transactions')
-    .select(
-      `
+  const buildQuery = (includeCategoryCol: boolean) => {
+    const selectCols = includeCategoryCol
+      ? `
+      id,
+      customer_id,
+      transaction_type,
+      payment_method,
+      amount_usd,
+      amount_ves,
+      change_usd,
+      change_ves,
+      applied_rate_id,
+      description,
+      category_name,
+      created_at,
+      customer:customers(full_name),
+      applied_rate:exchange_rates(id, currency_code, rate_value),
+      received_banknotes:banknotes!banknotes_transaction_id_fkey(id, serial_number, denomination, status)
+    `
+      : `
       id,
       customer_id,
       transaction_type,
@@ -104,54 +121,77 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
       customer:customers(full_name),
       applied_rate:exchange_rates(id, currency_code, rate_value),
       received_banknotes:banknotes!banknotes_transaction_id_fkey(id, serial_number, denomination, status)
-    `,
-      { count: 'exact' },
-    )
-    .order('created_at', { ascending: false })
+    `
 
-  if (month) {
-    const parts = month.split('-')
-    const yearNum = Number(parts[0])
-    const monthNum = Number(parts[1])
-    const startDate = new Date(Date.UTC(yearNum, monthNum - 1, 1, 0, 0, 0) - 86400000)
-    const endDate = new Date(Date.UTC(yearNum, monthNum, 1, 23, 59, 59, 999) + 86400000)
-    dbQuery = dbQuery.gte('created_at', startDate.toISOString()).lte('created_at', endDate.toISOString())
-  } else {
-    if (from) {
-      dbQuery = dbQuery.gte('created_at', `${from}T00:00:00.000Z`)
+    let qBuilder = client
+      .from('transactions')
+      .select(selectCols, { count: 'exact' })
+      .order('created_at', { ascending: false })
+
+    if (month) {
+      const parts = month.split('-')
+      const yearNum = Number(parts[0])
+      const monthNum = Number(parts[1])
+      const startDate = new Date(Date.UTC(yearNum, monthNum - 1, 1, 0, 0, 0) - 86400000)
+      const endDate = new Date(Date.UTC(yearNum, monthNum, 1, 23, 59, 59, 999) + 86400000)
+      qBuilder = qBuilder
+        .gte('created_at', startDate.toISOString())
+        .lte('created_at', endDate.toISOString())
+    } else {
+      if (from) {
+        qBuilder = qBuilder.gte('created_at', `${from}T00:00:00.000Z`)
+      }
+      if (to) {
+        qBuilder = qBuilder.lte('created_at', `${to}T23:59:59.999Z`)
+      }
     }
-    if (to) {
-      dbQuery = dbQuery.lte('created_at', `${to}T23:59:59.999Z`)
+
+    if (type === 'INFLOW') {
+      qBuilder = qBuilder.in('transaction_type', ['SALE', 'INCOME'])
+    } else if (type === 'OUTFLOW') {
+      qBuilder = qBuilder.in('transaction_type', ['EXPENSE', 'CASH_OUT'])
+    } else if (type === 'TRANSFERS') {
+      qBuilder = qBuilder.in('transaction_type', ['USD_PURCHASE', 'USD_SALE'])
+    } else if (type !== 'ALL') {
+      qBuilder = qBuilder.eq('transaction_type', type as TransactionType)
     }
+
+    if (paymentMethod !== 'ALL') {
+      qBuilder = qBuilder.eq('payment_method', paymentMethod as PaymentMethod)
+    }
+
+    if (category.length > 0) {
+      const escapedCat = category.replace(/[%_,()]/g, '')
+      if (includeCategoryCol) {
+        qBuilder = qBuilder.or(
+          `category_name.ilike.%${escapedCat}%,description.ilike.%${escapedCat}%`,
+        )
+      } else {
+        qBuilder = qBuilder.ilike('description', `%${escapedCat}%`)
+      }
+    }
+
+    if (orFilterParts.length > 0) {
+      qBuilder = qBuilder.or(orFilterParts.join(','))
+    }
+
+    return qBuilder.range(rangeStart, rangeEnd)
   }
 
-  if (type === 'INFLOW') {
-    dbQuery = dbQuery.in('transaction_type', ['SALE', 'INCOME'])
-  } else if (type === 'OUTFLOW') {
-    dbQuery = dbQuery.in('transaction_type', ['EXPENSE', 'CASH_OUT'])
-  } else if (type === 'TRANSFERS') {
-    dbQuery = dbQuery.in('transaction_type', ['USD_PURCHASE', 'USD_SALE'])
-  } else if (type !== 'ALL') {
-    dbQuery = dbQuery.eq('transaction_type', type as TransactionType)
+  let { data, count, error } = await buildQuery(true)
+  if (error && error.code === '42703') {
+    const retry = await buildQuery(false)
+    data = retry.data
+    count = retry.count
+    error = retry.error
   }
-
-  if (paymentMethod !== 'ALL') {
-    dbQuery = dbQuery.eq('payment_method', paymentMethod as PaymentMethod)
-  }
-
-  if (orFilterParts.length > 0) {
-    dbQuery = dbQuery.or(orFilterParts.join(','))
-  }
-
-  dbQuery = dbQuery.range(rangeStart, rangeEnd)
-
-  const { data, count, error } = await dbQuery
 
   if (error) {
     handleSupabaseError(error)
   }
 
-  const items: TransactionDetailDto[] = (data ?? []).map((tx) => {
+  const rows = (data ?? []) as unknown as Array<Record<string, unknown>>
+  const items: TransactionDetailDto[] = rows.map((tx) => {
     const customerRel = tx.customer as { full_name: string } | { full_name: string }[] | null
     const customerName = Array.isArray(customerRel)
       ? (customerRel[0]?.full_name ?? null)
@@ -163,7 +203,14 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
       | null
     const rateObj = Array.isArray(rateRel) ? (rateRel[0] ?? null) : rateRel
 
-    const rawNotes = Array.isArray(tx.received_banknotes) ? tx.received_banknotes : []
+    const rawNotes = Array.isArray(tx.received_banknotes)
+      ? (tx.received_banknotes as Array<{
+          id: string
+          serial_number: string
+          denomination: number
+          status: string
+        }>)
+      : []
     const banknotes: TransactionBanknoteBadgeDto[] = rawNotes.map((n) => ({
       id: n.id,
       serialNumber: n.serial_number,
@@ -172,18 +219,19 @@ export default defineEventHandler(async (event): Promise<PaginatedTransactionsRe
     }))
 
     return {
-      id: tx.id,
+      id: String(tx.id),
       transactionType: tx.transaction_type as TransactionType,
       paymentMethod: tx.payment_method as PaymentMethod,
       amountUsd: Number(tx.amount_usd ?? 0),
       amountVes: Number(tx.amount_ves ?? 0),
       changeUsd: Number(tx.change_usd ?? 0),
       changeVes: Number(tx.change_ves ?? 0),
-      description: tx.description,
-      createdAt: tx.created_at,
-      customerId: tx.customer_id,
+      description: (tx.description as string | null) ?? null,
+      categoryName: (tx.category_name as string | null) ?? null,
+      createdAt: String(tx.created_at),
+      customerId: (tx.customer_id as string | null) ?? null,
       customerName,
-      appliedRateId: tx.applied_rate_id,
+      appliedRateId: (tx.applied_rate_id as string | null) ?? null,
       appliedRate: rateObj
         ? {
             id: rateObj.id,

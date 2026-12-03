@@ -3,11 +3,21 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   BanknoteInputDto,
   BanknoteSearchResultDto,
+  CategoryDto,
   CustomerDirectoryItemDto,
   DashboardSummaryResponse,
   FlushBanknoteResult,
   PaymentMethod,
 } from '~/types/database'
+
+const DEFAULT_EXPENSE_CATEGORIES = [
+  'Salario',
+  'Proveedor / Mercancía',
+  'Gasto operativo',
+  'Servicios',
+  'Retiro de efectivo',
+  'Otro egreso',
+]
 
 const { activeModal, modalPreset, closeOperationModal, notifyDataMutated } = useOperationModals()
 const {
@@ -25,9 +35,14 @@ const availableUsdBalance = ref(0)
 const availableVesBalance = ref(0)
 const customers = ref<CustomerDirectoryItemDto[]>([])
 const inHandBanknotes = ref<BanknoteSearchResultDto[]>([])
+const categories = ref<CategoryDto[]>([])
 
 const paymentMethod = ref<PaymentMethod>('USD_CASH')
-const transactionType = ref<'EXPENSE' | 'CASH_OUT'>('EXPENSE')
+const selectedCategory = ref<string>('Gasto operativo')
+const showNewCategoryInput = ref(false)
+const newCategoryName = ref('')
+const isCreatingCategory = ref(false)
+
 const amountUsd = ref<number | null>(null)
 const amountVes = ref<number | null>(null)
 const description = ref('')
@@ -49,12 +64,23 @@ const allowNegativeBalance = ref(false)
 const isSubmitting = ref(false)
 const errorMessage = ref<string | null>(null)
 
-const quickReasons = ['Pago a proveedor', 'Gasto operativo', 'Servicios', 'Retiro de efectivo']
+const categoryNames = computed(() => {
+  const fromApi = categories.value.map((c) => c.name)
+  return Array.from(new Set([...DEFAULT_EXPENSE_CATEGORIES, ...fromApi]))
+})
+
+const derivedTransactionType = computed<'EXPENSE' | 'CASH_OUT'>(() =>
+  selectedCategory.value.trim().toLowerCase().includes('retiro') ? 'CASH_OUT' : 'EXPENSE',
+)
 
 const numericUsd = computed(() => roundMoney2(Number(amountUsd.value || 0)))
 const numericVes = computed(() => roundMoney2(Number(amountVes.value || 0)))
-const includesUsd = computed(() => paymentMethod.value === 'USD_CASH' || paymentMethod.value === 'MIXED')
-const includesVes = computed(() => paymentMethod.value === 'VES_BANK' || paymentMethod.value === 'MIXED')
+const includesUsd = computed(
+  () => paymentMethod.value === 'USD_CASH' || paymentMethod.value === 'MIXED',
+)
+const includesVes = computed(
+  () => paymentMethod.value === 'VES_BANK' || paymentMethod.value === 'MIXED',
+)
 
 const selectedOutgoingNotes = computed(() => {
   const idSet = new Set(spentBanknoteIds.value)
@@ -90,26 +116,56 @@ const dateChipLabel = computed(() => {
 
 async function loadContext() {
   try {
-    const [dashboardRes, customersRes, notesRes] = await Promise.all([
+    const [dashboardRes, customersRes, notesRes, catRes] = await Promise.all([
       $fetch<DashboardSummaryResponse>('/api/dashboard'),
       $fetch<{ items: CustomerDirectoryItemDto[] }>('/api/customers'),
       $fetch<{ items: BanknoteSearchResultDto[] }>('/api/banknotes/search', {
         query: { status: 'IN_HAND', limit: 200 },
       }),
+      $fetch<{ items: CategoryDto[] }>('/api/categories', { query: { kind: 'EXPENSE' } }),
     ])
     availableUsdBalance.value = dashboardRes.usdCashBalance ?? 0
     availableVesBalance.value = dashboardRes.bankBalanceVes ?? 0
     customers.value = customersRes.items ?? []
     inHandBanknotes.value = notesRes.items ?? []
+    categories.value = catRes.items ?? []
   } catch {
     // Non-blocking
+  }
+}
+
+async function addCustomCategory() {
+  const trimmed = newCategoryName.value.trim()
+  if (trimmed.length < 2) return
+  isCreatingCategory.value = true
+  try {
+    const res = await $fetch<{ success: boolean; category: CategoryDto }>('/api/categories', {
+      method: 'POST',
+      body: { kind: 'EXPENSE', name: trimmed },
+    })
+    categories.value = [...categories.value, res.category]
+    selectedCategory.value = res.category.name
+    newCategoryName.value = ''
+    showNewCategoryInput.value = false
+  } catch {
+    selectedCategory.value = trimmed
+    categories.value = [
+      ...categories.value,
+      { id: `local-${Date.now()}`, kind: 'EXPENSE', name: trimmed, isSystem: false },
+    ]
+    newCategoryName.value = ''
+    showNewCategoryInput.value = false
+  } finally {
+    isCreatingCategory.value = false
   }
 }
 
 function resetForm() {
   const preset = modalPreset.value
   paymentMethod.value = preset.method ?? 'USD_CASH'
-  transactionType.value = 'EXPENSE'
+  selectedCategory.value = 'Gasto operativo'
+  showNewCategoryInput.value = false
+  newCategoryName.value = ''
   amountUsd.value = null
   amountVes.value = null
   description.value = ''
@@ -156,8 +212,6 @@ watch(changeUsdToReceive, (nextChange) => {
 
 function handlePickedTotal(total: number) {
   spentBanknotesTotal.value = total
-  // Only pre-fill amountUsd if the user hasn't entered an expense amount yet;
-  // if they already entered e.g. $2 and picked a $5 bill, keep $2 and compute $3 change!
   if ((amountUsd.value === null || amountUsd.value <= 0) && total > 0) {
     amountUsd.value = total
   }
@@ -190,12 +244,6 @@ async function handleSubmit() {
     return
   }
 
-  if (description.value.trim().length < 2) {
-    errorMessage.value = 'Indica brevemente el motivo o concepto del egreso.'
-    return
-  }
-
-  // If outgoing banknotes exceed the expense amount, auto-commit pending change serials and verify exact match
   let finalChangeNotes: BanknoteInputDto[] = []
   if (changeUsdToReceive.value > 0) {
     if (changeBanknotesRef.value) {
@@ -221,17 +269,22 @@ async function handleSubmit() {
     }
   }
 
+  const finalDescription = description.value.trim()
+    ? `${selectedCategory.value} · ${description.value.trim()}`
+    : selectedCategory.value
+
   isSubmitting.value = true
   try {
     await $fetch('/api/cash-outs', {
       method: 'POST',
       body: {
-        transactionType: transactionType.value,
+        transactionType: derivedTransactionType.value,
         paymentMethod: paymentMethod.value,
         amountUsd: includesUsd.value ? numericUsd.value : 0,
         amountVes: includesVes.value ? numericVes.value : 0,
         customerId: showCustomerPicker.value ? customerId.value : null,
-        description: description.value.trim(),
+        categoryName: selectedCategory.value,
+        description: finalDescription,
         spentBanknoteIds: includesUsd.value ? spentBanknoteIds.value : [],
         changeUsd: changeUsdToReceive.value,
         changeBanknotes: finalChangeNotes,
@@ -245,12 +298,12 @@ async function handleSubmit() {
         ? `${formatUsd(numericUsd.value)} + ${formatVes(numericVes.value)}`
         : includesUsd.value
           ? changeUsdToReceive.value > 0
-            ? `${formatUsd(numericUsd.value)} · Vuelto recibido: ${formatUsd(changeUsdToReceive.value)}`
+            ? `${formatUsd(numericUsd.value)} · Vuelto: ${formatUsd(changeUsdToReceive.value)}`
             : formatUsd(numericUsd.value)
           : formatVes(numericVes.value)
 
     closeOperationModal()
-    notifyDataMutated(`✓ Egreso registrado (${summaryText})`)
+    notifyDataMutated(`✓ ${selectedCategory.value} registrado (${summaryText})`)
   } catch (err: unknown) {
     errorMessage.value =
       (err as { data?: { message?: string }; message?: string })?.data?.message ||
@@ -269,7 +322,7 @@ async function handleSubmit() {
       @click.self="!isSubmitting && closeOperationModal()"
     >
       <div
-        class="flex max-h-[94dvh] min-h-[84dvh] w-full max-w-none flex-col overflow-hidden rounded-t-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#0d131c] sm:min-h-0 sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-3xl lg:max-w-3xl"
+        class="flex max-h-[96dvh] min-h-[88dvh] w-full max-w-none flex-col overflow-hidden rounded-t-3xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#0d131c] sm:min-h-0 sm:max-h-[90dvh] sm:max-w-2xl sm:rounded-3xl lg:max-w-3xl"
       >
         <!-- Sticky Spacious Header -->
         <div
@@ -277,7 +330,7 @@ async function handleSubmit() {
         >
           <div class="flex items-center gap-3">
             <span
-              class="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-500/15 text-lg font-extrabold text-rose-600 dark:text-rose-400"
+              class="flex h-11 w-11 items-center justify-center rounded-xl bg-rose-500/15 text-xl font-extrabold text-rose-600 dark:text-rose-400"
             >
               −
             </span>
@@ -302,17 +355,17 @@ async function handleSubmit() {
           </button>
         </div>
 
-        <!-- Scrollable Modal Body -->
+        <!-- Smooth Scrollable Body -->
         <form
           id="expense-modal-form"
-          class="flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:space-y-5 sm:px-7 sm:py-5"
+          class="flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-5 sm:px-7 sm:py-6"
           @submit.prevent="handleSubmit"
         >
           <!-- 1. Currency Selector -->
           <div class="grid grid-cols-3 gap-2 rounded-2xl bg-slate-100 p-1.5 dark:bg-[#111823]">
             <button
               type="button"
-              class="min-h-[46px] rounded-xl px-3 py-2 text-sm font-extrabold transition"
+              class="min-h-[48px] rounded-xl px-3 py-2 text-sm font-extrabold transition sm:text-base"
               :class="
                 paymentMethod === 'VES_BANK'
                   ? 'bg-emerald-500 text-slate-950 shadow-sm'
@@ -324,7 +377,7 @@ async function handleSubmit() {
             </button>
             <button
               type="button"
-              class="min-h-[46px] rounded-xl px-3 py-2 text-sm font-extrabold transition"
+              class="min-h-[48px] rounded-xl px-3 py-2 text-sm font-extrabold transition sm:text-base"
               :class="
                 paymentMethod === 'USD_CASH'
                   ? 'bg-emerald-500 text-slate-950 shadow-sm'
@@ -336,7 +389,7 @@ async function handleSubmit() {
             </button>
             <button
               type="button"
-              class="min-h-[46px] rounded-xl px-3 py-2 text-sm font-extrabold transition"
+              class="min-h-[48px] rounded-xl px-3 py-2 text-sm font-extrabold transition sm:text-base"
               :class="
                 paymentMethod === 'MIXED'
                   ? 'bg-emerald-500 text-slate-950 shadow-sm'
@@ -350,7 +403,7 @@ async function handleSubmit() {
 
           <!-- 2. Hero Amount Card -->
           <div
-            class="space-y-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-[#111823] sm:p-5"
+            class="space-y-4 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-[#111823] sm:p-5"
           >
             <div v-if="includesUsd">
               <div class="mb-1.5 flex items-center justify-between gap-2">
@@ -370,14 +423,14 @@ async function handleSubmit() {
                   min="0"
                   inputmode="decimal"
                   placeholder="0.00"
-                  class="w-full bg-transparent text-3xl font-extrabold tracking-tight text-slate-900 placeholder-slate-300 focus:outline-none dark:text-white dark:placeholder-slate-700 sm:text-4xl"
+                  class="min-h-[48px] w-full bg-transparent text-3xl font-extrabold tracking-tight text-slate-900 placeholder-slate-300 focus:outline-none dark:text-white dark:placeholder-slate-700 sm:text-4xl"
                 >
               </div>
             </div>
 
             <div
               v-if="includesVes"
-              :class="includesUsd ? 'border-t border-slate-200 pt-3.5 dark:border-slate-800' : ''"
+              :class="includesUsd ? 'border-t border-slate-200 pt-4 dark:border-slate-800' : ''"
             >
               <div class="mb-1.5 flex items-center justify-between gap-2">
                 <label class="text-xs font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
@@ -396,55 +449,87 @@ async function handleSubmit() {
                   min="0"
                   inputmode="decimal"
                   placeholder="0.00"
-                  class="w-full bg-transparent text-3xl font-extrabold tracking-tight text-slate-900 placeholder-slate-300 focus:outline-none dark:text-white dark:placeholder-slate-700 sm:text-4xl"
+                  class="min-h-[48px] w-full bg-transparent text-3xl font-extrabold tracking-tight text-slate-900 placeholder-slate-300 focus:outline-none dark:text-white dark:placeholder-slate-700 sm:text-4xl"
                 >
               </div>
             </div>
           </div>
 
-          <!-- 3. Reason / Concept with 1-tap quick pills -->
+          <!-- 3. Clear Category Pills -->
           <div class="space-y-2.5">
-            <label class="block text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Concepto o motivo del egreso *
-            </label>
-            <input
-              v-model="description"
-              type="text"
-              required
-              maxlength="500"
-              placeholder="Ej: Compra de insumos, pago a proveedor..."
-              class="field-input min-h-[48px] text-base"
-            >
+            <div class="flex items-center justify-between gap-2">
+              <label class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                Categoría del egreso
+              </label>
+              <button
+                type="button"
+                class="text-xs font-bold text-emerald-600 hover:underline dark:text-emerald-400"
+                @click="showNewCategoryInput = !showNewCategoryInput"
+              >
+                {{ showNewCategoryInput ? 'Cancelar' : '+ Nueva categoría' }}
+              </button>
+            </div>
+
             <div class="flex flex-wrap gap-2">
               <button
-                v-for="preset in quickReasons"
-                :key="preset"
+                v-for="cat in categoryNames"
+                :key="cat"
                 type="button"
-                class="min-h-[36px] rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:border-emerald-500/50 hover:text-emerald-700 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-300 dark:hover:text-emerald-300"
-                @click="description = preset"
+                class="min-h-[44px] rounded-xl border px-3.5 py-2 text-sm font-bold transition"
+                :class="
+                  selectedCategory === cat
+                    ? 'border-emerald-500 bg-emerald-500 text-slate-950 shadow-sm'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-emerald-500/40 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-200'
+                "
+                @click="selectedCategory = cat"
               >
-                {{ preset }}
+                {{ cat }}
+              </button>
+            </div>
+
+            <div v-if="showNewCategoryInput" class="flex gap-2 pt-1">
+              <input
+                v-model="newCategoryName"
+                type="text"
+                maxlength="80"
+                placeholder="Ej: Alquiler, Transporte, Impuestos..."
+                class="field-input min-h-[48px] flex-1 text-base"
+                @keydown.enter.prevent="addCustomCategory"
+              >
+              <button
+                type="button"
+                class="btn-primary min-h-[48px] shrink-0 px-4 text-sm"
+                :disabled="isCreatingCategory || newCategoryName.trim().length < 2"
+                @click="addCustomCategory"
+              >
+                Agregar
               </button>
             </div>
           </div>
 
-          <!-- Quick Action Chips: Type, Date, Beneficiary -->
+          <!-- Optional detail note -->
+          <div class="space-y-1.5">
+            <label class="block text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+              Detalle / concepto (opcional)
+            </label>
+            <input
+              v-model="description"
+              type="text"
+              maxlength="500"
+              placeholder="Ej: Pago quincena, factura luz, mercancía..."
+              class="field-input min-h-[48px] text-base"
+            >
+          </div>
+
+          <!-- Quick Action Chips: Date, Beneficiary -->
           <div class="flex flex-wrap gap-2">
             <button
               type="button"
-              class="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2 text-xs font-bold text-slate-700 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-200 sm:text-sm"
-              @click="transactionType = transactionType === 'EXPENSE' ? 'CASH_OUT' : 'EXPENSE'"
-            >
-              {{ transactionType === 'EXPENSE' ? 'Tipo: Gasto' : 'Tipo: Retiro de caja' }}
-            </button>
-
-            <button
-              type="button"
-              class="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition sm:text-sm"
+              class="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-sm font-bold transition"
               :class="
                 showDatePicker
                   ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-300'
+                  : 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-300'
               "
               @click="showDatePicker = !showDatePicker"
             >
@@ -453,11 +538,11 @@ async function handleSubmit() {
 
             <button
               type="button"
-              class="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition sm:text-sm"
+              class="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-sm font-bold transition"
               :class="
                 showCustomerPicker
                   ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-300'
+                  : 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-800 dark:bg-[#111823] dark:text-slate-300'
               "
               @click="showCustomerPicker = !showCustomerPicker"
             >
@@ -539,9 +624,9 @@ async function handleSubmit() {
           </label>
         </form>
 
-        <!-- Sticky Spacious Footer -->
+        <!-- Sticky Footer -->
         <div
-          class="shrink-0 space-y-3 border-t border-slate-200 bg-white px-5 py-3.5 pb-[calc(1rem+env(safe-area-inset-bottom))] dark:border-slate-800 dark:bg-[#0d131c] sm:px-7 sm:py-4"
+          class="shrink-0 space-y-3 border-t border-slate-200 bg-white px-5 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))] dark:border-slate-800 dark:bg-[#0d131c] sm:px-7"
         >
           <p
             v-if="errorMessage"
@@ -553,15 +638,15 @@ async function handleSubmit() {
           <button
             type="submit"
             form="expense-modal-form"
-            class="btn-primary min-h-[52px] w-full text-base"
+            class="btn-primary min-h-[54px] w-full text-base sm:text-lg"
             :disabled="isSubmitting"
           >
             {{
               isSubmitting
                 ? 'Guardando egreso...'
                 : changeUsdToReceive > 0
-                  ? `Confirmar Egreso (${formatUsd(numericUsd)}) + Vuelto (${formatUsd(changeUsdToReceive)})`
-                  : 'Confirmar Egreso'
+                  ? `Confirmar ${selectedCategory} (${formatUsd(numericUsd)}) + Vuelto (${formatUsd(changeUsdToReceive)})`
+                  : `Confirmar ${selectedCategory}`
             }}
           </button>
         </div>

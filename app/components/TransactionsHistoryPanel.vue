@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type {
+  CategoryDto,
   CustomerDirectoryItemDto,
   ExchangeRateHistoryItemDto,
   PaginatedTransactionsResponse,
@@ -13,15 +14,19 @@ const props = withDefaults(
     title?: string
     defaultPageSize?: number
     showCalendarLink?: boolean
+    showMovementsLink?: boolean
     compactFiltersDefault?: boolean
     customers: CustomerDirectoryItemDto[]
     exchangeRates: ExchangeRateHistoryItemDto[]
+    categories?: CategoryDto[]
   }>(),
   {
     title: 'Historial de Movimientos',
     defaultPageSize: 10,
     showCalendarLink: false,
+    showMovementsLink: false,
     compactFiltersDefault: false,
+    categories: () => [],
   },
 )
 
@@ -43,11 +48,29 @@ const page = ref(1)
 const pageSize = ref(props.defaultPageSize)
 const typeFilter = ref<'ALL' | 'INFLOW' | 'OUTFLOW' | 'TRANSFERS' | 'USD_PURCHASE' | 'USD_SALE'>('ALL')
 const paymentMethodFilter = ref<'ALL' | PaymentMethod>('ALL')
+const categoryFilter = ref<string>('ALL')
 const fromDate = ref('')
 const toDate = ref('')
 const searchInput = ref('')
 const debouncedSearch = ref('')
 const filtersExpanded = ref(!props.compactFiltersDefault)
+
+const categoryOptions = computed(() => {
+  const defaults = [
+    'Venta',
+    'Ingreso de capital / base',
+    'Cobro de fiado',
+    'Otro ingreso',
+    'Salario',
+    'Proveedor / Mercancía',
+    'Gasto operativo',
+    'Servicios',
+    'Retiro de efectivo',
+    'Otro egreso',
+  ]
+  const extra = (props.categories ?? []).map((c) => c.name)
+  return Array.from(new Set([...defaults, ...extra]))
+})
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(searchInput, (value) => {
@@ -59,7 +82,7 @@ watch(searchInput, (value) => {
 })
 
 // Reset to page 1 on any filter or pageSize change
-watch([typeFilter, paymentMethodFilter, fromDate, toDate, pageSize], () => {
+watch([typeFilter, paymentMethodFilter, categoryFilter, fromDate, toDate, pageSize], () => {
   page.value = 1
 })
 
@@ -67,6 +90,7 @@ const hasActiveFilters = computed(
   () =>
     typeFilter.value !== 'ALL' ||
     paymentMethodFilter.value !== 'ALL' ||
+    categoryFilter.value !== 'ALL' ||
     fromDate.value !== '' ||
     toDate.value !== '' ||
     searchInput.value.trim() !== '',
@@ -75,6 +99,7 @@ const hasActiveFilters = computed(
 function clearFilters() {
   typeFilter.value = 'ALL'
   paymentMethodFilter.value = 'ALL'
+  categoryFilter.value = 'ALL'
   fromDate.value = ''
   toDate.value = ''
   searchInput.value = ''
@@ -90,6 +115,7 @@ const { data, pending, refresh } = await useFetch<PaginatedTransactionsResponse>
       pageSize: pageSize.value,
       type: typeFilter.value === 'ALL' ? undefined : typeFilter.value,
       paymentMethod: paymentMethodFilter.value === 'ALL' ? undefined : paymentMethodFilter.value,
+      category: categoryFilter.value === 'ALL' ? undefined : categoryFilter.value,
       from: fromDate.value || undefined,
       to: toDate.value || undefined,
       q: debouncedSearch.value || undefined,
@@ -217,6 +243,14 @@ async function confirmDeleteTransaction() {
         </button>
 
         <NuxtLink
+          v-if="showMovementsLink"
+          to="/movements"
+          class="text-xs font-bold text-emerald-700 hover:underline dark:text-emerald-400"
+        >
+          Ver todos →
+        </NuxtLink>
+
+        <NuxtLink
           v-if="showCalendarLink"
           to="/calendar"
           class="text-xs font-bold text-emerald-700 hover:underline dark:text-emerald-400"
@@ -235,13 +269,13 @@ async function confirmDeleteTransaction() {
         <!-- Text / serial search -->
         <div class="sm:col-span-2 lg:col-span-4">
           <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-            Buscar (cliente, descripción o serial)
+            Buscar (nombre, motivo o serial)
           </label>
           <input
             v-model="searchInput"
             type="text"
-            placeholder="Ej: María, calzado o PF1234..."
-            class="field-input py-2 text-sm"
+            placeholder="Ej: María, zapato o PF1234..."
+            class="field-input min-h-[44px] py-2 text-sm"
           >
         </div>
 
@@ -250,7 +284,7 @@ async function confirmDeleteTransaction() {
           <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
             Tipo
           </label>
-          <select v-model="typeFilter" class="field-input py-2 text-sm">
+          <select v-model="typeFilter" class="field-input min-h-[44px] py-2 text-sm">
             <option value="ALL">Todos</option>
             <option value="INFLOW">Ingresos</option>
             <option value="OUTFLOW">Egresos</option>
@@ -263,30 +297,43 @@ async function confirmDeleteTransaction() {
         <!-- Payment method / currency filter -->
         <div class="lg:col-span-2">
           <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-            Moneda / Medio
+            Moneda
           </label>
-          <select v-model="paymentMethodFilter" class="field-input py-2 text-sm">
-            <option value="ALL">Todos</option>
-            <option value="USD_CASH">USD Efectivo</option>
-            <option value="VES_BANK">Bs.D Banco</option>
-            <option value="MIXED">Mixto</option>
+          <select v-model="paymentMethodFilter" class="field-input min-h-[44px] py-2 text-sm">
+            <option value="ALL">Todas ($ y Bs)</option>
+            <option value="USD_CASH">Dólares ($)</option>
+            <option value="VES_BANK">Bolívares (Bs)</option>
+            <option value="MIXED">Mixto ($ + Bs)</option>
+          </select>
+        </div>
+
+        <!-- Category filter -->
+        <div class="lg:col-span-2">
+          <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            Categoría
+          </label>
+          <select v-model="categoryFilter" class="field-input min-h-[44px] py-2 text-sm">
+            <option value="ALL">Todas</option>
+            <option v-for="cat in categoryOptions" :key="cat" :value="cat">
+              {{ cat }}
+            </option>
           </select>
         </div>
 
         <!-- From date -->
-        <div class="lg:col-span-2">
+        <div class="lg:col-span-1">
           <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
             Desde
           </label>
-          <input v-model="fromDate" type="date" class="field-input py-2 text-sm">
+          <input v-model="fromDate" type="date" class="field-input min-h-[44px] px-2 py-2 text-xs">
         </div>
 
         <!-- To date -->
-        <div class="lg:col-span-2">
+        <div class="lg:col-span-1">
           <label class="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
             Hasta
           </label>
-          <input v-model="toDate" type="date" class="field-input py-2 text-sm">
+          <input v-model="toDate" type="date" class="field-input min-h-[44px] px-2 py-2 text-xs">
         </div>
       </div>
 
@@ -355,6 +402,12 @@ async function confirmDeleteTransaction() {
           <div class="flex flex-wrap items-center gap-2">
             <span class="rounded-lg px-2 py-0.5 text-xs font-bold" :class="txBadgeClass(tx.transactionType)">
               {{ transactionTypeLabel(tx.transactionType) }}
+            </span>
+            <span
+              v-if="tx.categoryName"
+              class="rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+            >
+              {{ tx.categoryName }}
             </span>
             <span class="text-xs font-medium text-slate-500 dark:text-slate-400">
               {{ paymentMethodLabel(tx.paymentMethod) }}

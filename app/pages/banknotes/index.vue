@@ -109,12 +109,22 @@ const filterOptions: Array<{ value: 'ALL' | BanknoteStatus; label: string }> = [
   <div class="space-y-5">
     <div>
       <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">
-        Buscador Anti-Falsificación y Seriales
+        Seriales de Billetes ($)
       </h1>
       <p class="text-sm text-slate-500 dark:text-slate-400">
-        Busca, edita o elimina billetes por serial, estado o fecha y recalcula tu caja al instante.
+        Si el billete salió falso, aquí ves al instante quién te lo dio, de cuánto es y cuándo entró a tu caja.
       </p>
     </div>
+
+    <ModuleHelpBanner
+      storage-key="seriales"
+      title="¿Para qué sirve Seriales?"
+      summary="Es tu escudo contra billetes falsos: aquí están todos los billetes en dólares ($) guardados en tu caja o ya entregados."
+      :tips="[
+        'Escribe el serial completo o solo los últimos números/letras para ubicar el billete en segundos.',
+        'Puedes marcar un billete como Falso, Entregado o En Caja, y editar o borrar si anotaste mal un serial.',
+      ]"
+    />
 
     <!-- Search box, date range & status filters -->
     <section class="card space-y-4">

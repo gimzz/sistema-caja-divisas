@@ -16,7 +16,6 @@ const emit = defineEmits<{
 }>()
 
 const { formatUsd, formatVes, formatRate, formatDateTime } = useFormatters()
-const { openTransferModal } = useOperationModals()
 
 const selectedCurrency = ref<CurrencyCode>('USDT')
 const customRateInput = ref<string>('')
@@ -366,19 +365,19 @@ async function saveCurrentRate() {
           </p>
         </div>
 
-        <button
-          type="button"
-          class="btn-primary w-full shrink-0 sm:w-auto"
-          @click="
-            openTransferModal({
+        <NuxtLink
+          :to="{
+            path: '/transfers/new',
+            query: {
               direction: 'VES_TO_USD',
               currency: selectedCurrency,
-              rate: activeRateNumber > 0 ? activeRateNumber : undefined,
-            })
-          "
+              rate: activeRateNumber > 0 ? String(activeRateNumber) : undefined,
+            },
+          }"
+          class="btn-primary w-full shrink-0 sm:w-auto"
         >
-          Transferir (Bs → $) →
-        </button>
+          Ir a Transferencias (Bs → $) →
+        </NuxtLink>
       </div>
     </div>
 

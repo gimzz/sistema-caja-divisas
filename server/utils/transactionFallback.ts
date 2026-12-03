@@ -365,38 +365,82 @@ export async function executeUsdSaleFallback(
 export async function executeSaleFallback(client: TypedSupabaseClient, payload: CreateSalePayload) {
   const txTimestamp = payload.createdAt || new Date().toISOString()
 
+  const lowerCat = (payload.categoryName ?? '').toLowerCase()
+  const isCapitalBase = lowerCat.includes('capital') || lowerCat.includes('base')
+
   const customerId = await resolveCustomerId(client, {
     customerId: payload.customerId,
     fullName: payload.customerFullName,
     phone: payload.customerPhone,
     notes: payload.customerNotes,
-    required: payload.transactionType === 'SALE' || payload.banknotes.length > 0,
+    required: payload.transactionType === 'SALE' && !isCapitalBase,
   })
 
-  const { data: tx, error: txError } = await client
+  let noteCustomerId = customerId
+  if (payload.banknotes.length > 0 && !noteCustomerId) {
+    const originName = isCapitalBase ? 'Capital / Base de Caja' : 'Ingreso Directo a Caja'
+    const { data: existingOrigin } = await client
+      .from('customers')
+      .select('id')
+      .ilike('full_name', originName)
+      .limit(1)
+      .maybeSingle()
+
+    if (existingOrigin?.id) {
+      noteCustomerId = existingOrigin.id
+    } else {
+      const { data: createdOrigin, error: originErr } = await client
+        .from('customers')
+        .insert({
+          full_name: originName,
+          notes: 'Origen automático para billetes USD ingresados sin cliente',
+        })
+        .select('id')
+        .single()
+      if (originErr) handleSupabaseError(originErr)
+      noteCustomerId = createdOrigin.id
+    }
+  }
+
+  const baseTxPayload = {
+    customer_id: customerId,
+    transaction_type: payload.transactionType,
+    payment_method: payload.paymentMethod,
+    amount_usd: Number(payload.amountUsd.toFixed(2)),
+    amount_ves: Number(payload.amountVes.toFixed(2)),
+    change_usd: Number(payload.changeUsd.toFixed(2)),
+    change_ves: Number(payload.changeVes.toFixed(2)),
+    applied_rate_id: payload.appliedRateId ?? null,
+    description: payload.description ?? null,
+    created_at: txTimestamp,
+  }
+
+  let { data: tx, error: txError } = await client
     .from('transactions')
     .insert({
-      customer_id: customerId,
-      transaction_type: payload.transactionType,
-      payment_method: payload.paymentMethod,
-      amount_usd: Number(payload.amountUsd.toFixed(2)),
-      amount_ves: Number(payload.amountVes.toFixed(2)),
-      change_usd: Number(payload.changeUsd.toFixed(2)),
-      change_ves: Number(payload.changeVes.toFixed(2)),
-      applied_rate_id: payload.appliedRateId ?? null,
-      description: payload.description ?? null,
-      created_at: txTimestamp,
+      ...baseTxPayload,
+      ...(payload.categoryName ? { category_name: payload.categoryName } : {}),
     })
     .select('id, created_at')
     .single()
 
-  if (txError) handleSupabaseError(txError)
+  if (txError && txError.code === '42703') {
+    const retry = await client
+      .from('transactions')
+      .insert(baseTxPayload)
+      .select('id, created_at')
+      .single()
+    tx = retry.data
+    txError = retry.error
+  }
 
-  if (payload.banknotes.length > 0 && customerId) {
+  if (txError || !tx) handleSupabaseError(txError ?? { message: 'Error al crear movimiento.' })
+
+  if (payload.banknotes.length > 0 && noteCustomerId) {
     const { error: notesError } = await client.from('banknotes').insert(
       payload.banknotes.map((item) => ({
         transaction_id: tx.id,
-        customer_id: customerId,
+        customer_id: noteCustomerId!,
         serial_number: item.serialNumber.trim().toUpperCase(),
         denomination: item.denomination,
         status: 'IN_HAND' as const,
@@ -531,23 +575,38 @@ export async function executeCashOutFallback(
     }
   }
 
-  const { data: tx, error: txError } = await client
+  const baseCashOutTx = {
+    customer_id: txCustomerId,
+    transaction_type: payload.transactionType,
+    payment_method: payload.paymentMethod,
+    amount_usd: Number(payload.amountUsd.toFixed(2)),
+    amount_ves: Number(payload.amountVes.toFixed(2)),
+    change_usd: expectedChangeUsd,
+    change_ves: 0,
+    description: payload.description,
+    created_at: txTimestamp,
+  }
+
+  let { data: tx, error: txError } = await client
     .from('transactions')
     .insert({
-      customer_id: txCustomerId,
-      transaction_type: payload.transactionType,
-      payment_method: payload.paymentMethod,
-      amount_usd: Number(payload.amountUsd.toFixed(2)),
-      amount_ves: Number(payload.amountVes.toFixed(2)),
-      change_usd: expectedChangeUsd,
-      change_ves: 0,
-      description: payload.description,
-      created_at: txTimestamp,
+      ...baseCashOutTx,
+      ...(payload.categoryName ? { category_name: payload.categoryName } : {}),
     })
     .select('id, created_at')
     .single()
 
-  if (txError) handleSupabaseError(txError)
+  if (txError && txError.code === '42703') {
+    const retry = await client
+      .from('transactions')
+      .insert(baseCashOutTx)
+      .select('id, created_at')
+      .single()
+    tx = retry.data
+    txError = retry.error
+  }
+
+  if (txError || !tx) handleSupabaseError(txError ?? { message: 'Error al crear egreso.' })
 
   if (payload.spentBanknoteIds.length > 0) {
     const { error: spendError } = await client

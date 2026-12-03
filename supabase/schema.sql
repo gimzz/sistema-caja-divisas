@@ -64,7 +64,7 @@ ALTER TABLE public.transactions
 
 UPDATE public.transactions
 SET transaction_type = 'INCOME'
-WHERE transaction_type NOT IN ('SALE', 'INCOME', 'USD_PURCHASE', 'EXPENSE', 'CASH_OUT');
+WHERE transaction_type NOT IN ('SALE', 'INCOME', 'USD_PURCHASE', 'USD_SALE', 'EXPENSE', 'CASH_OUT');
 
 ALTER TABLE public.transactions
   ADD CONSTRAINT chk_transactions_type CHECK (
@@ -72,6 +72,7 @@ ALTER TABLE public.transactions
       'SALE',
       'INCOME',
       'USD_PURCHASE',
+      'USD_SALE',
       'EXPENSE',
       'CASH_OUT'
     )
@@ -200,7 +201,7 @@ CREATE TRIGGER trg_customers_normalize
   EXECUTE FUNCTION public.fn_normalize_customer_fields();
 
 -- ============================================================================
--- 5. Analytical View: vw_account_summary (Unified Inflows & Outflows)
+-- 5. Analytical View: vw_account_summary (Unified Inflows, Outflows & Transfers)
 -- ============================================================================
 
 DROP VIEW IF EXISTS public.vw_account_summary;
@@ -240,8 +241,11 @@ untracked_usd_stats AS (
         WHEN t.transaction_type IN ('SALE', 'INCOME', 'USD_PURCHASE')
           THEN (t.amount_usd - COALESCE(in_n.total_in_notes, 0.00))
              - CASE WHEN t.change_usd > 0 THEN GREATEST(t.change_usd - COALESCE(out_n.total_out_notes, 0.00), 0.00) ELSE 0.00 END
-        WHEN t.transaction_type IN ('EXPENSE', 'CASH_OUT')
+        WHEN t.transaction_type = 'USD_SALE'
           THEN -GREATEST(t.amount_usd - COALESCE(out_n.total_out_notes, 0.00), 0.00)
+             + GREATEST(t.change_usd - COALESCE(in_n.total_in_notes, 0.00), 0.00)
+        WHEN t.transaction_type IN ('EXPENSE', 'CASH_OUT')
+          THEN COALESCE(out_n.total_out_notes, 0.00) - COALESCE(in_n.total_in_notes, 0.00) - t.amount_usd
         ELSE 0.00
       END
     ), 0.00)::NUMERIC(14, 2) AS untracked_usd_cash_balance
@@ -253,8 +257,8 @@ bank_stats AS (
   SELECT
     COALESCE(SUM(
       CASE
-        WHEN transaction_type IN ('SALE', 'INCOME') THEN amount_ves - change_ves
-        WHEN transaction_type IN ('USD_PURCHASE', 'EXPENSE', 'CASH_OUT') THEN -amount_ves
+        WHEN transaction_type IN ('SALE', 'INCOME', 'USD_SALE') THEN amount_ves - change_ves
+        WHEN transaction_type IN ('USD_PURCHASE', 'EXPENSE', 'CASH_OUT') THEN -amount_ves - change_ves
         ELSE 0.00
       END
     ), 0.00)::NUMERIC(14, 2) AS bank_balance_ves
@@ -306,20 +310,31 @@ LEFT JOIN latest_usdt usdt ON TRUE;
 -- 6. Atomic Transactional RPC Functions (sp_*)
 -- ============================================================================
 
--- Remove deprecated and previous function overloads cleanly
-DROP FUNCTION IF EXISTS public.sp_register_opening_balance(VARCHAR, NUMERIC, NUMERIC, TEXT, UUID, JSONB);
-DROP FUNCTION IF EXISTS public.sp_register_opening_balance(VARCHAR, NUMERIC, NUMERIC, TEXT, UUID, JSONB, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB);
-DROP FUNCTION IF EXISTS public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[]);
-DROP FUNCTION IF EXISTS public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN);
-DROP FUNCTION IF EXISTS public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN);
-DROP FUNCTION IF EXISTS public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_update_transaction(UUID, VARCHAR, VARCHAR, NUMERIC, NUMERIC, NUMERIC, NUMERIC, UUID, UUID, TEXT, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_delete_transaction(UUID);
-DROP FUNCTION IF EXISTS public.sp_update_banknote(UUID, VARCHAR, INT, UUID, VARCHAR, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.sp_delete_banknote(UUID);
+-- Drop ANY historical overloads of our RPC functions so PostgREST never sees ambiguous or stale signatures
+DO $$
+DECLARE
+  v_func RECORD;
+BEGIN
+  FOR v_func IN
+    SELECT p.oid::regprocedure AS proc_signature
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN (
+        'sp_register_opening_balance',
+        'sp_register_sale',
+        'sp_register_usd_purchase',
+        'sp_register_usd_sale',
+        'sp_register_cash_out',
+        'sp_update_transaction',
+        'sp_delete_transaction',
+        'sp_update_banknote',
+        'sp_delete_banknote'
+      )
+  LOOP
+    EXECUTE 'DROP FUNCTION IF EXISTS ' || v_func.proc_signature || ' CASCADE';
+  END LOOP;
+END $$;
 
 -- 6.1 sp_register_sale (unified inflow handler for SALE and INCOME with custom date)
 CREATE OR REPLACE FUNCTION public.sp_register_sale(
@@ -402,7 +417,6 @@ BEGIN
 
   v_banknotes_count := jsonb_array_length(p_banknotes);
 
-  -- Resolve or create customer / origin
   IF p_customer_id IS NOT NULL THEN
     SELECT id INTO v_customer_id
     FROM public.customers
@@ -419,7 +433,6 @@ BEGIN
     RAISE EXCEPTION 'A customer is required to register a sale or trace USD banknotes';
   END IF;
 
-  -- Validate incoming USD banknotes payload
   IF p_amount_usd > 0 THEN
     IF p_transaction_type = 'SALE' AND v_banknotes_count = 0 THEN
       RAISE EXCEPTION 'At least one banknote serial is required when amount_usd > 0';
@@ -462,7 +475,6 @@ BEGIN
     END IF;
   END IF;
 
-  -- Validate optional change banknotes leaving the cash box
   IF p_change_banknote_ids IS NOT NULL AND array_length(p_change_banknote_ids, 1) IS NOT NULL THEN
     SELECT COUNT(*), COALESCE(SUM(denomination), 0)::NUMERIC(14, 2)
     INTO v_change_notes_count, v_change_notes_sum
@@ -548,7 +560,7 @@ BEGIN
 END;
 $$;
 
--- 6.2 sp_register_usd_purchase (with custom date)
+-- 6.2 sp_register_usd_purchase (Transfer: Banco Bs.D -> Efectivo USD, with optional change/vuelto)
 CREATE OR REPLACE FUNCTION public.sp_register_usd_purchase(
   p_amount_ves NUMERIC(14, 2),
   p_amount_usd NUMERIC(14, 2),
@@ -562,7 +574,10 @@ CREATE OR REPLACE FUNCTION public.sp_register_usd_purchase(
   p_description TEXT DEFAULT NULL,
   p_banknotes JSONB DEFAULT '[]'::JSONB,
   p_allow_negative_balance BOOLEAN DEFAULT FALSE,
-  p_created_at TIMESTAMPTZ DEFAULT NULL
+  p_created_at TIMESTAMPTZ DEFAULT NULL,
+  p_change_usd NUMERIC(14, 2) DEFAULT 0.00,
+  p_change_ves NUMERIC(14, 2) DEFAULT 0.00,
+  p_change_banknote_ids UUID[] DEFAULT ARRAY[]::UUID[]
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -578,6 +593,8 @@ DECLARE
   v_banknotes_count INT := 0;
   v_banknotes_sum NUMERIC(14, 2) := 0.00;
   v_distinct_serials_count INT := 0;
+  v_change_notes_count INT := 0;
+  v_change_notes_sum NUMERIC(14, 2) := 0.00;
 BEGIN
   IF auth.uid() IS NULL THEN
     RAISE EXCEPTION 'Authentication required';
@@ -591,20 +608,22 @@ BEGIN
     RAISE EXCEPTION 'amount_usd must be greater than 0';
   END IF;
 
+  IF p_change_usd IS NULL OR p_change_usd < 0 OR p_change_ves IS NULL OR p_change_ves < 0 THEN
+    RAISE EXCEPTION 'Change amounts must be non-negative';
+  END IF;
+
+  IF p_change_usd >= p_amount_usd THEN
+    RAISE EXCEPTION 'Change in USD cannot be greater than or equal to gross USD received';
+  END IF;
+
   PERFORM pg_advisory_xact_lock(hashtext('ves_bank_balance_lock'));
 
-  SELECT COALESCE(SUM(
-    CASE
-      WHEN transaction_type IN ('SALE', 'INCOME') THEN amount_ves - change_ves
-      WHEN transaction_type IN ('USD_PURCHASE', 'EXPENSE', 'CASH_OUT') THEN -amount_ves
-      ELSE 0.00
-    END
-  ), 0.00)::NUMERIC(14, 2)
+  SELECT bank_balance_ves
   INTO v_current_ves_balance
-  FROM public.transactions;
+  FROM public.vw_account_summary;
 
-  IF NOT p_allow_negative_balance AND v_current_ves_balance < p_amount_ves THEN
-    RAISE EXCEPTION 'Insufficient VES bank balance (available: %, requested: %)', v_current_ves_balance, p_amount_ves;
+  IF NOT p_allow_negative_balance AND v_current_ves_balance < (p_amount_ves + p_change_ves) THEN
+    RAISE EXCEPTION 'Insufficient VES bank balance (available: %, requested: %)', v_current_ves_balance, (p_amount_ves + p_change_ves);
   END IF;
 
   IF p_applied_rate_id IS NOT NULL THEN
@@ -689,12 +708,30 @@ BEGIN
     RAISE EXCEPTION 'Sum of banknote denominations (%) does not match amount_usd (%)', v_banknotes_sum, p_amount_usd;
   END IF;
 
+  IF p_change_banknote_ids IS NOT NULL AND array_length(p_change_banknote_ids, 1) IS NOT NULL THEN
+    SELECT COUNT(*), COALESCE(SUM(denomination), 0)::NUMERIC(14, 2)
+    INTO v_change_notes_count, v_change_notes_sum
+    FROM public.banknotes
+    WHERE id = ANY(p_change_banknote_ids)
+      AND status = 'IN_HAND';
+
+    IF v_change_notes_count <> array_length(p_change_banknote_ids, 1) THEN
+      RAISE EXCEPTION 'One or more selected change banknotes are not currently IN_HAND';
+    END IF;
+
+    IF v_change_notes_sum > p_change_usd THEN
+      RAISE EXCEPTION 'Sum of selected change banknotes (%) exceeds change_usd (%)', v_change_notes_sum, p_change_usd;
+    END IF;
+  END IF;
+
   INSERT INTO public.transactions (
     customer_id,
     transaction_type,
     payment_method,
     amount_usd,
     amount_ves,
+    change_usd,
+    change_ves,
     applied_rate_id,
     description,
     created_at
@@ -705,6 +742,8 @@ BEGIN
     'VES_BANK',
     p_amount_usd,
     p_amount_ves,
+    p_change_usd,
+    p_change_ves,
     v_applied_rate_id,
     NULLIF(TRIM(p_description), ''),
     v_tx_timestamp
@@ -728,28 +767,46 @@ BEGIN
     v_tx_timestamp
   FROM jsonb_to_recordset(p_banknotes) AS b(serial_number TEXT, denomination INT);
 
+  IF v_change_notes_count > 0 THEN
+    UPDATE public.banknotes
+    SET status = 'SPENT',
+        spent_transaction_id = v_transaction_id
+    WHERE id = ANY(p_change_banknote_ids)
+      AND status = 'IN_HAND';
+  END IF;
+
   RETURN jsonb_build_object(
     'transaction_id', v_transaction_id,
     'customer_id', v_customer_id,
     'applied_rate_id', v_applied_rate_id,
     'amount_ves', p_amount_ves,
     'amount_usd', p_amount_usd,
+    'change_usd', p_change_usd,
+    'change_ves', p_change_ves,
     'banknotes_inserted', v_banknotes_count,
-    'new_bank_balance_ves', (v_current_ves_balance - p_amount_ves)::NUMERIC(14, 2),
+    'change_banknotes_spent', v_change_notes_count,
+    'new_bank_balance_ves', (v_current_ves_balance - p_amount_ves - p_change_ves)::NUMERIC(14, 2),
     'created_at', v_tx_timestamp
   );
 END;
 $$;
 
--- 6.3 sp_register_cash_out (with custom date)
-CREATE OR REPLACE FUNCTION public.sp_register_cash_out(
-  p_transaction_type VARCHAR DEFAULT 'CASH_OUT',
-  p_payment_method VARCHAR DEFAULT 'VES_BANK',
-  p_amount_usd NUMERIC(14, 2) DEFAULT 0.00,
-  p_amount_ves NUMERIC(14, 2) DEFAULT 0.00,
+-- 6.3 sp_register_usd_sale (Transfer: Efectivo USD -> Banco Bs.D, with optional change/vuelto)
+CREATE OR REPLACE FUNCTION public.sp_register_usd_sale(
+  p_amount_usd NUMERIC(14, 2),
+  p_amount_ves NUMERIC(14, 2),
+  p_applied_rate_id UUID DEFAULT NULL,
+  p_currency_code VARCHAR DEFAULT NULL,
+  p_rate_value NUMERIC(14, 4) DEFAULT NULL,
   p_customer_id UUID DEFAULT NULL,
+  p_counterparty_full_name VARCHAR DEFAULT NULL,
+  p_counterparty_phone VARCHAR DEFAULT NULL,
+  p_counterparty_notes TEXT DEFAULT NULL,
   p_description TEXT DEFAULT NULL,
   p_spent_banknote_ids UUID[] DEFAULT ARRAY[]::UUID[],
+  p_change_usd NUMERIC(14, 2) DEFAULT 0.00,
+  p_change_ves NUMERIC(14, 2) DEFAULT 0.00,
+  p_change_banknotes JSONB DEFAULT '[]'::JSONB,
   p_allow_negative_balance BOOLEAN DEFAULT FALSE,
   p_created_at TIMESTAMPTZ DEFAULT NULL
 )
@@ -759,12 +816,248 @@ SECURITY INVOKER
 SET search_path = public
 AS $$
 DECLARE
+  v_customer_id UUID;
+  v_applied_rate_id UUID;
   v_transaction_id UUID;
+  v_tx_timestamp TIMESTAMPTZ := COALESCE(p_created_at, NOW());
+  v_current_usd_balance NUMERIC(14, 2) := 0.00;
+  v_current_ves_balance NUMERIC(14, 2) := 0.00;
+  v_spent_notes_count INT := 0;
+  v_spent_notes_sum NUMERIC(14, 2) := 0.00;
+  v_change_notes_count INT := 0;
+  v_change_notes_sum NUMERIC(14, 2) := 0.00;
+  v_distinct_serials_count INT := 0;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF p_amount_usd IS NULL OR p_amount_usd <= 0 THEN
+    RAISE EXCEPTION 'amount_usd must be greater than 0';
+  END IF;
+
+  IF p_amount_ves IS NULL OR p_amount_ves <= 0 THEN
+    RAISE EXCEPTION 'amount_ves must be greater than 0';
+  END IF;
+
+  IF p_change_usd IS NULL OR p_change_usd < 0 OR p_change_ves IS NULL OR p_change_ves < 0 THEN
+    RAISE EXCEPTION 'Change amounts must be non-negative';
+  END IF;
+
+  IF p_change_usd >= p_amount_usd THEN
+    RAISE EXCEPTION 'Change in USD cannot be greater than or equal to gross USD sent';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('ves_bank_balance_lock'));
+
+  SELECT usd_cash_balance, bank_balance_ves
+  INTO v_current_usd_balance, v_current_ves_balance
+  FROM public.vw_account_summary;
+
+  IF NOT p_allow_negative_balance AND v_current_usd_balance < (p_amount_usd - p_change_usd) THEN
+    RAISE EXCEPTION 'Insufficient USD cash balance (available: %, requested: %)', v_current_usd_balance, (p_amount_usd - p_change_usd);
+  END IF;
+
+  -- Resolve or create exchange rate
+  IF p_applied_rate_id IS NOT NULL THEN
+    SELECT id INTO v_applied_rate_id
+    FROM public.exchange_rates
+    WHERE id = p_applied_rate_id;
+
+    IF v_applied_rate_id IS NULL THEN
+      RAISE EXCEPTION 'Referenced exchange rate does not exist';
+    END IF;
+  ELSIF p_currency_code IS NOT NULL AND p_rate_value IS NOT NULL THEN
+    IF p_currency_code NOT IN ('EUR', 'USDT') THEN
+      RAISE EXCEPTION 'Invalid currency_code: %', p_currency_code;
+    END IF;
+    IF p_rate_value <= 0 THEN
+      RAISE EXCEPTION 'rate_value must be greater than 0';
+    END IF;
+
+    INSERT INTO public.exchange_rates (currency_code, rate_value, recorded_at)
+    VALUES (p_currency_code, p_rate_value, v_tx_timestamp)
+    RETURNING id INTO v_applied_rate_id;
+  ELSIF p_currency_code IS NOT NULL THEN
+    IF p_currency_code NOT IN ('EUR', 'USDT') THEN
+      RAISE EXCEPTION 'Invalid currency_code: %', p_currency_code;
+    END IF;
+
+    SELECT id INTO v_applied_rate_id
+    FROM public.exchange_rates
+    WHERE currency_code = p_currency_code
+    ORDER BY recorded_at DESC
+    LIMIT 1;
+  END IF;
+
+  IF p_change_banknotes IS NULL THEN
+    p_change_banknotes := '[]'::JSONB;
+  END IF;
+  v_change_notes_count := jsonb_array_length(p_change_banknotes);
+
+  -- Resolve optional counterparty (required if returning tracked change banknotes)
+  IF p_customer_id IS NOT NULL THEN
+    SELECT id INTO v_customer_id FROM public.customers WHERE id = p_customer_id;
+    IF v_customer_id IS NULL THEN
+      RAISE EXCEPTION 'Customer not found for id %', p_customer_id;
+    END IF;
+  ELSIF p_counterparty_full_name IS NOT NULL AND LENGTH(TRIM(p_counterparty_full_name)) > 0 THEN
+    INSERT INTO public.customers (full_name, phone, notes)
+    VALUES (TRIM(p_counterparty_full_name), NULLIF(TRIM(p_counterparty_phone), ''), NULLIF(TRIM(p_counterparty_notes), ''))
+    RETURNING id INTO v_customer_id;
+  ELSIF v_change_notes_count > 0 THEN
+    RAISE EXCEPTION 'A customer is required to register received change banknotes';
+  END IF;
+
+  -- Validate spent banknotes leaving cash box
+  IF p_spent_banknote_ids IS NOT NULL AND array_length(p_spent_banknote_ids, 1) IS NOT NULL THEN
+    SELECT COUNT(*), COALESCE(SUM(denomination), 0)::NUMERIC(14, 2)
+    INTO v_spent_notes_count, v_spent_notes_sum
+    FROM public.banknotes
+    WHERE id = ANY(p_spent_banknote_ids)
+      AND status = 'IN_HAND';
+
+    IF v_spent_notes_count <> array_length(p_spent_banknote_ids, 1) THEN
+      RAISE EXCEPTION 'One or more selected banknotes are not currently IN_HAND';
+    END IF;
+
+    IF v_spent_notes_sum > p_amount_usd THEN
+      RAISE EXCEPTION 'Sum of selected banknotes (%) exceeds amount_usd (%)', v_spent_notes_sum, p_amount_usd;
+    END IF;
+  END IF;
+
+  -- Validate incoming USD change banknotes (if buyer returned change bills)
+  IF v_change_notes_count > 0 THEN
+    SELECT
+      COALESCE(SUM(b.denomination), 0)::NUMERIC(14, 2),
+      COUNT(DISTINCT UPPER(TRIM(b.serial_number)))
+    INTO v_change_notes_sum, v_distinct_serials_count
+    FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT);
+
+    IF EXISTS (
+      SELECT 1
+      FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT)
+      WHERE b.serial_number IS NULL
+         OR LENGTH(TRIM(b.serial_number)) = 0
+         OR LENGTH(TRIM(b.serial_number)) > 30
+         OR b.denomination IS NULL
+         OR b.denomination NOT IN (1, 2, 5, 10, 20, 50, 100)
+    ) THEN
+      RAISE EXCEPTION 'One or more change banknotes have an invalid serial_number or denomination';
+    END IF;
+
+    IF v_distinct_serials_count <> v_change_notes_count THEN
+      RAISE EXCEPTION 'Duplicate banknote serial numbers detected in change banknotes';
+    END IF;
+
+    IF v_change_notes_sum > p_change_usd THEN
+      RAISE EXCEPTION 'Sum of change banknotes (%) exceeds change_usd (%)', v_change_notes_sum, p_change_usd;
+    END IF;
+  END IF;
+
+  INSERT INTO public.transactions (
+    customer_id,
+    transaction_type,
+    payment_method,
+    amount_usd,
+    amount_ves,
+    change_usd,
+    change_ves,
+    applied_rate_id,
+    description,
+    created_at
+  )
+  VALUES (
+    v_customer_id,
+    'USD_SALE',
+    'USD_CASH',
+    p_amount_usd,
+    p_amount_ves,
+    p_change_usd,
+    p_change_ves,
+    v_applied_rate_id,
+    NULLIF(TRIM(p_description), ''),
+    v_tx_timestamp
+  )
+  RETURNING id INTO v_transaction_id;
+
+  IF v_spent_notes_count > 0 THEN
+    UPDATE public.banknotes
+    SET status = 'SPENT',
+        spent_transaction_id = v_transaction_id
+    WHERE id = ANY(p_spent_banknote_ids)
+      AND status = 'IN_HAND';
+  END IF;
+
+  IF v_change_notes_count > 0 THEN
+    INSERT INTO public.banknotes (
+      transaction_id,
+      customer_id,
+      serial_number,
+      denomination,
+      status,
+      received_at
+    )
+    SELECT
+      v_transaction_id,
+      v_customer_id,
+      UPPER(TRIM(b.serial_number)),
+      b.denomination,
+      'IN_HAND',
+      v_tx_timestamp
+    FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT);
+  END IF;
+
+  RETURN jsonb_build_object(
+    'transaction_id', v_transaction_id,
+    'customer_id', v_customer_id,
+    'applied_rate_id', v_applied_rate_id,
+    'amount_usd', p_amount_usd,
+    'amount_ves', p_amount_ves,
+    'change_usd', p_change_usd,
+    'change_ves', p_change_ves,
+    'banknotes_marked_spent', v_spent_notes_count,
+    'change_banknotes_inserted', v_change_notes_count,
+    'new_usd_cash_balance', (v_current_usd_balance - p_amount_usd + p_change_usd)::NUMERIC(14, 2),
+    'new_bank_balance_ves', (v_current_ves_balance + p_amount_ves - p_change_ves)::NUMERIC(14, 2),
+    'created_at', v_tx_timestamp
+  );
+END;
+$$;
+
+-- 6.4 sp_register_cash_out (with custom date and optional USD change banknotes when spent bills > amount_usd)
+CREATE OR REPLACE FUNCTION public.sp_register_cash_out(
+  p_transaction_type VARCHAR DEFAULT 'CASH_OUT',
+  p_payment_method VARCHAR DEFAULT 'VES_BANK',
+  p_amount_usd NUMERIC(14, 2) DEFAULT 0.00,
+  p_amount_ves NUMERIC(14, 2) DEFAULT 0.00,
+  p_customer_id UUID DEFAULT NULL,
+  p_description TEXT DEFAULT NULL,
+  p_spent_banknote_ids UUID[] DEFAULT ARRAY[]::UUID[],
+  p_allow_negative_balance BOOLEAN DEFAULT FALSE,
+  p_created_at TIMESTAMPTZ DEFAULT NULL,
+  p_change_usd NUMERIC(14, 2) DEFAULT 0.00,
+  p_change_banknotes JSONB DEFAULT '[]'::JSONB,
+  p_counterparty_full_name VARCHAR DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_transaction_id UUID;
+  v_tx_customer_id UUID;
+  v_note_customer_id UUID;
   v_tx_timestamp TIMESTAMPTZ := COALESCE(p_created_at, NOW());
   v_current_ves_balance NUMERIC(14, 2) := 0.00;
   v_current_usd_balance NUMERIC(14, 2) := 0.00;
   v_spent_notes_count INT := 0;
   v_spent_notes_sum NUMERIC(14, 2) := 0.00;
+  v_expected_change_usd NUMERIC(14, 2) := 0.00;
+  v_change_notes_count INT := 0;
+  v_change_notes_sum NUMERIC(14, 2) := 0.00;
+  v_distinct_serials_count INT := 0;
 BEGIN
   IF auth.uid() IS NULL THEN
     RAISE EXCEPTION 'Authentication required';
@@ -786,6 +1079,10 @@ BEGIN
     RAISE EXCEPTION 'Amounts must be non-negative';
   END IF;
 
+  IF p_change_usd IS NULL OR p_change_usd < 0 THEN
+    RAISE EXCEPTION 'Change amount must be non-negative';
+  END IF;
+
   IF p_payment_method = 'USD_CASH' AND (p_amount_usd <= 0 OR p_amount_ves <> 0) THEN
     RAISE EXCEPTION 'USD_CASH outflow requires amount_usd > 0 and amount_ves = 0';
   END IF;
@@ -797,6 +1094,16 @@ BEGIN
   IF p_payment_method = 'MIXED' AND (p_amount_usd <= 0 OR p_amount_ves <= 0) THEN
     RAISE EXCEPTION 'MIXED outflow requires both amount_usd > 0 and amount_ves > 0';
   END IF;
+
+  IF p_change_banknotes IS NULL THEN
+    p_change_banknotes := '[]'::JSONB;
+  END IF;
+
+  IF jsonb_typeof(p_change_banknotes) <> 'array' THEN
+    RAISE EXCEPTION 'p_change_banknotes must be a JSONB array';
+  END IF;
+
+  v_change_notes_count := jsonb_array_length(p_change_banknotes);
 
   PERFORM pg_advisory_xact_lock(hashtext('ves_bank_balance_lock'));
 
@@ -812,6 +1119,7 @@ BEGIN
     RAISE EXCEPTION 'Insufficient USD cash balance (available: %, requested: %)', v_current_usd_balance, p_amount_usd;
   END IF;
 
+  -- Validate spent banknotes leaving cash box
   IF p_spent_banknote_ids IS NOT NULL AND array_length(p_spent_banknote_ids, 1) IS NOT NULL THEN
     IF p_amount_usd <= 0 THEN
       RAISE EXCEPTION 'Cannot mark USD banknotes as SPENT when amount_usd = 0';
@@ -826,9 +1134,75 @@ BEGIN
     IF v_spent_notes_count <> array_length(p_spent_banknote_ids, 1) THEN
       RAISE EXCEPTION 'One or more selected banknotes are not currently IN_HAND';
     END IF;
+  END IF;
 
-    IF v_spent_notes_sum > p_amount_usd THEN
-      RAISE EXCEPTION 'Sum of selected banknotes (%) exceeds amount_usd (%)', v_spent_notes_sum, p_amount_usd;
+  -- Calculate expected USD change when outgoing physical banknotes exceed net expense amount
+  v_expected_change_usd := GREATEST(v_spent_notes_sum - p_amount_usd, 0.00)::NUMERIC(14, 2);
+
+  IF v_expected_change_usd > 0 THEN
+    IF p_change_usd <> v_expected_change_usd THEN
+      RAISE EXCEPTION 'Expected change_usd (%) does not match provided change_usd (%)', v_expected_change_usd, p_change_usd;
+    END IF;
+
+    IF v_change_notes_count = 0 THEN
+      RAISE EXCEPTION 'Change banknotes are required when spent banknotes exceed amount_usd (change: %)', v_expected_change_usd;
+    END IF;
+
+    SELECT
+      COALESCE(SUM(b.denomination), 0)::NUMERIC(14, 2),
+      COUNT(DISTINCT UPPER(TRIM(b.serial_number)))
+    INTO v_change_notes_sum, v_distinct_serials_count
+    FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT);
+
+    IF EXISTS (
+      SELECT 1
+      FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT)
+      WHERE b.serial_number IS NULL
+         OR LENGTH(TRIM(b.serial_number)) < 3
+         OR LENGTH(TRIM(b.serial_number)) > 30
+         OR b.denomination IS NULL
+         OR b.denomination NOT IN (1, 2, 5, 10, 20, 50, 100)
+    ) THEN
+      RAISE EXCEPTION 'One or more change banknotes have an invalid serial_number or denomination';
+    END IF;
+
+    IF v_distinct_serials_count <> v_change_notes_count THEN
+      RAISE EXCEPTION 'Duplicate banknote serial numbers detected in change banknotes';
+    END IF;
+
+    IF v_change_notes_sum <> v_expected_change_usd THEN
+      RAISE EXCEPTION 'Sum of change banknotes (%) does not match change_usd (%)', v_change_notes_sum, v_expected_change_usd;
+    END IF;
+  ELSE
+    IF p_change_usd > 0 OR v_change_notes_count > 0 THEN
+      RAISE EXCEPTION 'Change banknotes can only be attached when spent banknotes exceed amount_usd';
+    END IF;
+  END IF;
+
+  -- Resolve optional customer / beneficiary
+  IF p_customer_id IS NOT NULL THEN
+    SELECT id INTO v_tx_customer_id FROM public.customers WHERE id = p_customer_id;
+    IF v_tx_customer_id IS NULL THEN
+      RAISE EXCEPTION 'Customer not found for id %', p_customer_id;
+    END IF;
+  ELSIF p_counterparty_full_name IS NOT NULL AND LENGTH(TRIM(p_counterparty_full_name)) > 0 THEN
+    INSERT INTO public.customers (full_name)
+    VALUES (TRIM(p_counterparty_full_name))
+    RETURNING id INTO v_tx_customer_id;
+  END IF;
+
+  -- Ensure a valid customer_id exists for incoming change banknotes (banknotes.customer_id is NOT NULL)
+  v_note_customer_id := v_tx_customer_id;
+  IF v_change_notes_count > 0 AND v_note_customer_id IS NULL THEN
+    SELECT id INTO v_note_customer_id
+    FROM public.customers
+    WHERE LOWER(full_name) = 'vuelto / cambio en caja'
+    LIMIT 1;
+
+    IF v_note_customer_id IS NULL THEN
+      INSERT INTO public.customers (full_name, notes)
+      VALUES ('Vuelto / Cambio en Caja', 'Registro automático para billetes recibidos como vuelto en egresos')
+      RETURNING id INTO v_note_customer_id;
     END IF;
   END IF;
 
@@ -838,15 +1212,19 @@ BEGIN
     payment_method,
     amount_usd,
     amount_ves,
+    change_usd,
+    change_ves,
     description,
     created_at
   )
   VALUES (
-    p_customer_id,
+    v_tx_customer_id,
     p_transaction_type,
     p_payment_method,
     p_amount_usd,
     p_amount_ves,
+    v_expected_change_usd,
+    0.00,
     TRIM(p_description),
     v_tx_timestamp
   )
@@ -860,13 +1238,34 @@ BEGIN
       AND status = 'IN_HAND';
   END IF;
 
+  IF v_change_notes_count > 0 THEN
+    INSERT INTO public.banknotes (
+      transaction_id,
+      customer_id,
+      serial_number,
+      denomination,
+      status,
+      received_at
+    )
+    SELECT
+      v_transaction_id,
+      v_note_customer_id,
+      UPPER(TRIM(b.serial_number)),
+      b.denomination,
+      'IN_HAND',
+      v_tx_timestamp
+    FROM jsonb_to_recordset(p_change_banknotes) AS b(serial_number TEXT, denomination INT);
+  END IF;
+
   RETURN jsonb_build_object(
     'transaction_id', v_transaction_id,
     'transaction_type', p_transaction_type,
     'payment_method', p_payment_method,
     'amount_usd', p_amount_usd,
     'amount_ves', p_amount_ves,
+    'change_usd', v_expected_change_usd,
     'banknotes_marked_spent', v_spent_notes_count,
+    'change_banknotes_inserted', v_change_notes_count,
     'new_usd_cash_balance', (v_current_usd_balance - p_amount_usd)::NUMERIC(14, 2),
     'new_bank_balance_ves', (v_current_ves_balance - p_amount_ves)::NUMERIC(14, 2),
     'created_at', v_tx_timestamp
@@ -874,7 +1273,7 @@ BEGIN
 END;
 $$;
 
--- 6.4 sp_update_transaction (atomic edit keeping vw_account_summary exact)
+-- 6.5 sp_update_transaction (atomic edit keeping vw_account_summary exact)
 CREATE OR REPLACE FUNCTION public.sp_update_transaction(
   p_transaction_id UUID,
   p_transaction_type VARCHAR,
@@ -909,7 +1308,7 @@ BEGIN
     RAISE EXCEPTION 'Transaction not found';
   END IF;
 
-  IF p_transaction_type NOT IN ('SALE', 'INCOME', 'USD_PURCHASE', 'EXPENSE', 'CASH_OUT') THEN
+  IF p_transaction_type NOT IN ('SALE', 'INCOME', 'USD_PURCHASE', 'USD_SALE', 'EXPENSE', 'CASH_OUT') THEN
     RAISE EXCEPTION 'Invalid transaction_type: %', p_transaction_type;
   END IF;
 
@@ -963,7 +1362,7 @@ BEGIN
 END;
 $$;
 
--- 6.5 sp_delete_transaction (atomically restores spent banknotes and deletes transaction)
+-- 6.6 sp_delete_transaction
 CREATE OR REPLACE FUNCTION public.sp_delete_transaction(
   p_transaction_id UUID
 )
@@ -1002,7 +1401,7 @@ BEGIN
 END;
 $$;
 
--- 6.6 sp_update_banknote (updates serial, denomination, customer, status, date & syncs parent amount_usd)
+-- 6.7 sp_update_banknote
 CREATE OR REPLACE FUNCTION public.sp_update_banknote(
   p_banknote_id UUID,
   p_serial_number VARCHAR,
@@ -1082,7 +1481,7 @@ BEGIN
 END;
 $$;
 
--- 6.7 sp_delete_banknote (deletes banknote & recalculates parent transaction / cash balance atomically)
+-- 6.8 sp_delete_banknote
 CREATE OR REPLACE FUNCTION public.sp_delete_banknote(
   p_banknote_id UUID
 )
@@ -1180,8 +1579,9 @@ REVOKE ALL ON public.transactions FROM PUBLIC, anon;
 REVOKE ALL ON public.banknotes FROM PUBLIC, anon;
 REVOKE ALL ON public.vw_account_summary FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ) FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ) FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ, NUMERIC, NUMERIC, UUID[]) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_usd_sale(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, UUID[], NUMERIC, NUMERIC, JSONB, BOOLEAN, TIMESTAMPTZ) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_update_transaction(UUID, VARCHAR, VARCHAR, NUMERIC, NUMERIC, NUMERIC, NUMERIC, UUID, UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_delete_transaction(UUID) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.sp_update_banknote(UUID, VARCHAR, INT, UUID, VARCHAR, TIMESTAMPTZ) FROM PUBLIC, anon;
@@ -1193,9 +1593,13 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.transactions TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.banknotes TO authenticated;
 GRANT SELECT ON public.vw_account_summary TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_register_sale(VARCHAR, NUMERIC, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, UUID, TEXT, JSONB, NUMERIC, NUMERIC, UUID[], VARCHAR, TIMESTAMPTZ) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_usd_purchase(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, JSONB, BOOLEAN, TIMESTAMPTZ, NUMERIC, NUMERIC, UUID[]) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_usd_sale(NUMERIC, NUMERIC, UUID, VARCHAR, NUMERIC, UUID, VARCHAR, VARCHAR, TEXT, TEXT, UUID[], NUMERIC, NUMERIC, JSONB, BOOLEAN, TIMESTAMPTZ) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_register_cash_out(VARCHAR, VARCHAR, NUMERIC, NUMERIC, UUID, TEXT, UUID[], BOOLEAN, TIMESTAMPTZ, NUMERIC, JSONB, VARCHAR) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_update_transaction(UUID, VARCHAR, VARCHAR, NUMERIC, NUMERIC, NUMERIC, NUMERIC, UUID, UUID, TEXT, TIMESTAMPTZ) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_delete_transaction(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_update_banknote(UUID, VARCHAR, INT, UUID, VARCHAR, TIMESTAMPTZ) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.sp_delete_banknote(UUID) TO authenticated;
+
+-- Force PostgREST (Supabase API) to immediately refresh its schema cache
+NOTIFY pgrst, 'reload schema';

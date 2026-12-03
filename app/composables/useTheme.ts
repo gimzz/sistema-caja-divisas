@@ -1,5 +1,5 @@
 export function useTheme() {
-  const isDark = useState<boolean>('app-theme-dark', () => false)
+  const isDark = useState<boolean>('app-theme-dark', () => true)
 
   const applyTheme = (dark: boolean) => {
     isDark.value = dark
@@ -17,12 +17,12 @@ export function useTheme() {
     if (!import.meta.client) return
     try {
       const saved = localStorage.getItem('theme')
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-      const dark = saved === 'dark' || (!saved && prefersDark)
+      const dark = saved !== 'light'
       isDark.value = dark
       document.documentElement.classList.toggle('dark', dark)
     } catch {
-      isDark.value = document.documentElement.classList.contains('dark')
+      isDark.value = true
+      document.documentElement.classList.add('dark')
     }
   }
 

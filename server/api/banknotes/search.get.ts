@@ -21,6 +21,7 @@ export default defineEventHandler(async (event): Promise<{ items: BanknoteSearch
   const parsedLimit = Number(query.limit ?? 100)
   const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 250) : 100
 
+  // Disambiguate foreign keys explicitly (banknotes has both transaction_id and spent_transaction_id)
   let dbQuery = client
     .from('banknotes')
     .select(
@@ -31,12 +32,12 @@ export default defineEventHandler(async (event): Promise<{ items: BanknoteSearch
       status,
       received_at,
       updated_at,
-      customer:customers!inner (
+      customer:customers!banknotes_customer_id_fkey (
         id,
         full_name,
         phone
       ),
-      transaction:transactions!inner (
+      transaction:transactions!banknotes_transaction_id_fkey (
         id,
         transaction_type,
         payment_method,

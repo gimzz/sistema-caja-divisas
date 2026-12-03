@@ -4,6 +4,7 @@ export type TransactionType =
   | 'SALE'
   | 'INCOME'
   | 'USD_PURCHASE'
+  | 'USD_SALE'
   | 'EXPENSE'
   | 'CASH_OUT'
 
@@ -125,8 +126,11 @@ export interface CreateCashOutDto {
   amountUsd: number
   amountVes: number
   customerId?: string | null
+  counterpartyFullName?: string | null
   description: string
   spentBanknoteIds?: string[]
+  changeUsd?: number
+  changeBanknotes?: BanknoteInputDto[]
   allowNegativeBalance?: boolean
   createdAt?: string | null
 }
@@ -158,6 +162,18 @@ export interface CreateExchangeRateDto {
   recordedAt?: string | null
 }
 
+export interface BanknotePendingState {
+  hasPending: boolean
+  pendingDenomination: BanknoteDenomination
+  pendingSerial: string
+}
+
+export interface FlushBanknoteResult {
+  ok: boolean
+  notes: BanknoteInputDto[]
+  error?: string
+}
+
 export interface UpdateExchangeRateDto {
   currencyCode: CurrencyCode
   rateValue: number
@@ -186,6 +202,13 @@ export interface AppliedRateSummaryDto {
   rateValue: number
 }
 
+export interface TransactionBanknoteBadgeDto {
+  id: string
+  serialNumber: string
+  denomination: BanknoteDenomination
+  status: BanknoteStatus
+}
+
 export interface TransactionDetailDto {
   id: string
   transactionType: TransactionType
@@ -200,6 +223,15 @@ export interface TransactionDetailDto {
   customerName: string | null
   appliedRateId: string | null
   appliedRate: AppliedRateSummaryDto | null
+  banknotes?: TransactionBanknoteBadgeDto[]
+}
+
+export interface PaginatedTransactionsResponse {
+  items: TransactionDetailDto[]
+  total: number
+  page: number
+  pageSize: number
+  totalPages: number
 }
 
 export type RecentTransactionDto = TransactionDetailDto
@@ -488,6 +520,9 @@ export type Database = {
           p_banknotes?: Array<{ serial_number: string; denomination: BanknoteDenomination }>
           p_allow_negative_balance?: boolean
           p_created_at?: string | null
+          p_change_usd?: number
+          p_change_ves?: number
+          p_change_banknote_ids?: string[]
         }
         Returns: {
           transaction_id: string
@@ -495,7 +530,44 @@ export type Database = {
           applied_rate_id: string | null
           amount_ves: number
           amount_usd: number
+          change_usd: number
+          change_ves: number
           banknotes_inserted: number
+          change_banknotes_spent: number
+          new_bank_balance_ves: number
+          created_at: string
+        }
+      }
+      sp_register_usd_sale: {
+        Args: {
+          p_amount_usd: number
+          p_amount_ves: number
+          p_applied_rate_id?: string | null
+          p_currency_code?: CurrencyCode | null
+          p_rate_value?: number | null
+          p_customer_id?: string | null
+          p_counterparty_full_name?: string | null
+          p_counterparty_phone?: string | null
+          p_counterparty_notes?: string | null
+          p_description?: string | null
+          p_spent_banknote_ids?: string[]
+          p_change_usd?: number
+          p_change_ves?: number
+          p_change_banknotes?: Array<{ serial_number: string; denomination: BanknoteDenomination }>
+          p_allow_negative_balance?: boolean
+          p_created_at?: string | null
+        }
+        Returns: {
+          transaction_id: string
+          customer_id: string | null
+          applied_rate_id: string | null
+          amount_usd: number
+          amount_ves: number
+          change_usd: number
+          change_ves: number
+          banknotes_marked_spent: number
+          change_banknotes_inserted: number
+          new_usd_cash_balance: number
           new_bank_balance_ves: number
           created_at: string
         }
@@ -511,6 +583,9 @@ export type Database = {
           p_spent_banknote_ids?: string[]
           p_allow_negative_balance?: boolean
           p_created_at?: string | null
+          p_change_usd?: number
+          p_change_banknotes?: Array<{ serial_number: string; denomination: number }>
+          p_counterparty_full_name?: string | null
         }
         Returns: {
           transaction_id: string
@@ -518,7 +593,9 @@ export type Database = {
           payment_method: PaymentMethod
           amount_usd: number
           amount_ves: number
+          change_usd: number
           banknotes_marked_spent: number
+          change_banknotes_inserted: number
           new_usd_cash_balance: number
           new_bank_balance_ves: number
           created_at: string

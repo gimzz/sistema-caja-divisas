@@ -1,18 +1,39 @@
 <script setup lang="ts">
+import { onMounted, ref, watch } from 'vue'
+import type { ActiveOperationModal } from '~/composables/useOperationModals'
+
 const supabase = useSupabaseClient()
 const user = useSupabaseUser()
 const route = useRoute()
 const { isDark, initTheme, toggleTheme } = useTheme()
+const { checkFirstVisit, openTutorial } = useOnboarding()
+const {
+  activeModal,
+  toastMessage,
+  openIncomeModal,
+  openExpenseModal,
+  openTransferModal,
+} = useOperationModals()
 
-const allNavItems = [
-  { to: '/', label: 'Resumen', shortLabel: 'Inicio', icon: 'home', inBottomNav: true },
-  { to: '/sales/new', label: 'Ingresos', shortLabel: 'Ingreso', icon: 'plus', inBottomNav: true },
-  { to: '/cash-out/new', label: 'Egresos', shortLabel: 'Egreso', icon: 'out', inBottomNav: true },
-  { to: '/calendar', label: 'Calendario', shortLabel: 'Agenda', icon: 'calendar', inBottomNav: true },
-  { to: '/banknotes', label: 'Seriales', shortLabel: 'Seriales', icon: 'search', inBottomNav: true },
-  { to: '/usd-purchase/new', label: 'Comprar USD', shortLabel: 'Comprar', icon: 'swap', inBottomNav: true },
-  { to: '/customers', label: 'Clientes', shortLabel: 'Clientes', icon: 'users', inBottomNav: false },
-] as const
+type NavItem = {
+  id: string
+  label: string
+  shortLabel: string
+  icon: 'home' | 'plus' | 'out' | 'swap' | 'calendar' | 'search' | 'users'
+  inBottomNav: boolean
+  to?: string
+  modal?: Exclude<ActiveOperationModal, null>
+}
+
+const allNavItems: NavItem[] = [
+  { id: 'home', to: '/', label: 'Resumen', shortLabel: 'Inicio', icon: 'home', inBottomNav: true },
+  { id: 'income', modal: 'income', label: 'Ingresos', shortLabel: 'Ingreso', icon: 'plus', inBottomNav: true },
+  { id: 'expense', modal: 'expense', label: 'Egresos', shortLabel: 'Egreso', icon: 'out', inBottomNav: true },
+  { id: 'transfer', modal: 'transfer', label: 'Transferencias', shortLabel: 'Transferir', icon: 'swap', inBottomNav: true },
+  { id: 'calendar', to: '/calendar', label: 'Calendario', shortLabel: 'Agenda', icon: 'calendar', inBottomNav: true },
+  { id: 'banknotes', to: '/banknotes', label: 'Seriales', shortLabel: 'Seriales', icon: 'search', inBottomNav: true },
+  { id: 'customers', to: '/customers', label: 'Clientes', shortLabel: 'Clientes', icon: 'users', inBottomNav: false },
+]
 
 const bottomNavItems = allNavItems.filter((item) => item.inBottomNav)
 
@@ -21,6 +42,15 @@ const mobileMenuOpen = ref(false)
 
 onMounted(() => {
   initTheme()
+  if (user.value) {
+    checkFirstVisit()
+  }
+})
+
+watch(user, (currentUser) => {
+  if (currentUser) {
+    checkFirstVisit()
+  }
 })
 
 watch(
@@ -29,6 +59,13 @@ watch(
     mobileMenuOpen.value = false
   },
 )
+
+function triggerModal(modal: Exclude<ActiveOperationModal, null>) {
+  mobileMenuOpen.value = false
+  if (modal === 'income') openIncomeModal()
+  else if (modal === 'expense') openExpenseModal()
+  else openTransferModal()
+}
 
 async function handleSignOut() {
   isSigningOut.value = true
@@ -40,25 +77,29 @@ async function handleSignOut() {
   }
 }
 
-function isActive(path: string): boolean {
-  if (path === '/') return route.path === '/'
-  return route.path.startsWith(path)
+function isNavItemActive(item: NavItem): boolean {
+  if (item.modal) {
+    return activeModal.value === item.modal
+  }
+  if (!item.to) return false
+  if (item.to === '/') return route.path === '/' && activeModal.value === null
+  return route.path.startsWith(item.to) && activeModal.value === null
 }
 </script>
 
 <template>
   <div
-    class="min-h-screen bg-slate-50 pb-[calc(5.25rem+env(safe-area-inset-bottom))] text-slate-900 transition-colors duration-200 dark:bg-slate-950 dark:text-slate-100 lg:pb-10"
+    class="min-h-screen bg-slate-50 pb-[calc(5.25rem+env(safe-area-inset-bottom))] text-slate-900 transition-colors duration-200 dark:bg-[#090d12] dark:text-slate-100 lg:pb-10"
   >
     <!-- Responsive Header -->
     <header
-      class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur dark:border-slate-800 dark:bg-slate-900/95"
+      class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur dark:border-slate-800/90 dark:bg-[#0d131c]/95"
     >
       <div class="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3">
         <!-- Brand -->
         <NuxtLink to="/" class="flex min-w-0 items-center gap-2.5">
           <span
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-base font-extrabold text-white shadow-sm dark:bg-emerald-500 dark:text-slate-950 sm:h-10 sm:w-10 sm:text-lg"
+            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-base font-extrabold text-white shadow-sm dark:bg-gradient-to-br dark:from-emerald-400 dark:to-lime-400 dark:text-slate-950 sm:h-10 sm:w-10 sm:text-lg"
           >
             $
           </span>
@@ -74,23 +115,48 @@ function isActive(path: string): boolean {
 
         <!-- Desktop Navigation -->
         <nav v-if="user" class="hidden items-center gap-1 lg:flex">
-          <NuxtLink
-            v-for="item in allNavItems"
-            :key="item.to"
-            :to="item.to"
-            class="whitespace-nowrap rounded-xl px-2.5 py-2 text-sm font-semibold transition xl:px-3"
-            :class="
-              isActive(item.to)
-                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-            "
-          >
-            {{ item.label }}
-          </NuxtLink>
+          <template v-for="item in allNavItems" :key="item.id">
+            <button
+              v-if="item.modal"
+              type="button"
+              class="whitespace-nowrap rounded-xl px-2.5 py-2 text-sm font-semibold transition xl:px-3"
+              :class="
+                isNavItemActive(item)
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
+              "
+              @click="triggerModal(item.modal)"
+            >
+              {{ item.label }}
+            </button>
+            <NuxtLink
+              v-else
+              :to="item.to!"
+              class="whitespace-nowrap rounded-xl px-2.5 py-2 text-sm font-semibold transition xl:px-3"
+              :class="
+                isNavItemActive(item)
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
+              "
+            >
+              {{ item.label }}
+            </NuxtLink>
+          </template>
         </nav>
 
-        <!-- Right Controls: Dark Mode + User / Mobile Drawer Button -->
+        <!-- Right Controls: Help (?) + Dark Mode + User / Mobile Drawer Button -->
         <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            v-if="user"
+            type="button"
+            class="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-sm font-extrabold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            aria-label="Abrir guía rápida de uso"
+            title="Guía rápida / Tutorial"
+            @click="openTutorial"
+          >
+            ?
+          </button>
+
           <button
             type="button"
             class="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-amber-300 dark:hover:bg-slate-700"
@@ -174,12 +240,12 @@ function isActive(path: string): boolean {
         </div>
       </div>
 
-      <!-- Collapsible Mobile Drawer (All 7 sections + Logout) -->
+      <!-- Collapsible Mobile Drawer -->
       <div
         v-if="user && mobileMenuOpen"
-        class="border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900 lg:hidden"
+        class="border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-[#0d131c] lg:hidden"
       >
-        <div class="mb-3 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/70">
+        <div class="mb-3 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-[#111823]">
           <span class="min-w-0 truncate text-xs font-medium text-slate-600 dark:text-slate-300">
             {{ user.email }}
           </span>
@@ -194,19 +260,33 @@ function isActive(path: string): boolean {
         </div>
 
         <div class="grid grid-cols-2 gap-2">
-          <NuxtLink
-            v-for="item in allNavItems"
-            :key="item.to"
-            :to="item.to"
-            class="flex min-h-[44px] items-center justify-center rounded-xl px-3 py-2 text-sm font-bold transition"
-            :class="
-              isActive(item.to)
-                ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-            "
-          >
-            {{ item.label }}
-          </NuxtLink>
+          <template v-for="item in allNavItems" :key="item.id">
+            <button
+              v-if="item.modal"
+              type="button"
+              class="flex min-h-[44px] items-center justify-center rounded-xl px-3 py-2 text-sm font-bold transition"
+              :class="
+                isNavItemActive(item)
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#111823] dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+              @click="triggerModal(item.modal)"
+            >
+              {{ item.label }}
+            </button>
+            <NuxtLink
+              v-else
+              :to="item.to!"
+              class="flex min-h-[44px] items-center justify-center rounded-xl px-3 py-2 text-sm font-bold transition"
+              :class="
+                isNavItemActive(item)
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#111823] dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+            >
+              {{ item.label }}
+            </NuxtLink>
+          </template>
         </div>
       </div>
     </header>
@@ -216,44 +296,88 @@ function isActive(path: string): boolean {
       <slot />
     </main>
 
+    <!-- Floating Success Toast -->
+    <Transition
+      enter-active-class="transition duration-200 ease-out"
+      enter-from-class="translate-y-2 opacity-0"
+      enter-to-class="translate-y-0 opacity-100"
+      leave-active-class="transition duration-150 ease-in"
+      leave-from-class="translate-y-0 opacity-100"
+      leave-to-class="translate-y-2 opacity-0"
+    >
+      <div
+        v-if="toastMessage"
+        class="pointer-events-none fixed inset-x-4 bottom-[calc(5.2rem+env(safe-area-inset-bottom))] z-50 flex justify-center lg:inset-x-auto lg:bottom-6 lg:right-6"
+      >
+        <div
+          class="pointer-events-auto rounded-2xl border border-emerald-500/40 bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white shadow-xl shadow-emerald-950/30 dark:bg-emerald-500 dark:text-slate-950"
+        >
+          {{ toastMessage }}
+        </div>
+      </div>
+    </Transition>
+
     <!-- iPhone / Mobile Fixed Bottom Navigation -->
     <nav
       v-if="user"
-      class="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-1.5 pb-[calc(0.4rem+env(safe-area-inset-bottom))] pt-1.5 shadow-lg backdrop-blur dark:border-slate-800 dark:bg-slate-900/95 lg:hidden"
+      class="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-1.5 pb-[calc(0.4rem+env(safe-area-inset-bottom))] pt-1.5 shadow-lg backdrop-blur dark:border-slate-800/90 dark:bg-[#0d131c]/95 lg:hidden"
     >
       <div class="grid grid-cols-6 gap-1">
-        <NuxtLink
-          v-for="item in bottomNavItems"
-          :key="item.to"
-          :to="item.to"
-          class="flex min-h-[46px] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-bold transition"
-          :class="
-            isActive(item.to)
-              ? 'bg-emerald-600 text-white shadow-sm dark:bg-emerald-500 dark:text-slate-950'
-              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-          "
-        >
-          <svg v-if="item.icon === 'home'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1v-9.5z" />
-          </svg>
-          <svg v-else-if="item.icon === 'plus'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.4">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-7-7h14" />
-          </svg>
-          <svg v-else-if="item.icon === 'out'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M17 8l4 4m0 0l-4 4m4-4H7m6 8H5a2 2 0 01-2-2V6a2 2 0 012-2h8" />
-          </svg>
-          <svg v-else-if="item.icon === 'calendar'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-          </svg>
-          <svg v-else-if="item.icon === 'search'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z" />
-          </svg>
-          <svg v-else class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
-          </svg>
-          <span class="truncate">{{ item.shortLabel }}</span>
-        </NuxtLink>
+        <template v-for="item in bottomNavItems" :key="item.id">
+          <button
+            v-if="item.modal"
+            type="button"
+            class="flex min-h-[46px] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-bold transition"
+            :class="
+              isNavItemActive(item)
+                ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            "
+            @click="triggerModal(item.modal)"
+          >
+            <svg v-if="item.icon === 'plus'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.4">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-7-7h14" />
+            </svg>
+            <svg v-else-if="item.icon === 'out'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 8l4 4m0 0l-4 4m4-4H7m6 8H5a2 2 0 01-2-2V6a2 2 0 012-2h8" />
+            </svg>
+            <svg v-else class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
+            </svg>
+            <span class="truncate">{{ item.shortLabel }}</span>
+          </button>
+
+          <NuxtLink
+            v-else
+            :to="item.to!"
+            class="flex min-h-[46px] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-bold transition"
+            :class="
+              isNavItemActive(item)
+                ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            "
+          >
+            <svg v-if="item.icon === 'home'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5v-6H9v6H4a1 1 0 01-1-1v-9.5z" />
+            </svg>
+            <svg v-else-if="item.icon === 'calendar'" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+            </svg>
+            <svg v-else class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z" />
+            </svg>
+            <span class="truncate">{{ item.shortLabel }}</span>
+          </NuxtLink>
+        </template>
       </div>
     </nav>
+
+    <!-- Global Quick Operation Modals -->
+    <template v-if="user">
+      <IncomeModal />
+      <ExpenseModal />
+      <TransferModal />
+      <OnboardingTutorialModal />
+    </template>
   </div>
 </template>

@@ -2,6 +2,7 @@
 import type { CustomerDirectoryItemDto } from '~/types/database'
 
 const { formatUsd, formatDateTime, transactionTypeLabel } = useFormatters()
+const { dataVersion } = useOperationModals()
 
 const searchQuery = ref('')
 const debouncedQuery = ref('')
@@ -22,6 +23,10 @@ const { data, pending, refresh } = await useFetch<{ items: CustomerDirectoryItem
     })),
   },
 )
+
+watch(dataVersion, () => {
+  refresh()
+})
 
 const expandedCustomerId = ref<string | null>(null)
 const showCreateModal = ref(false)

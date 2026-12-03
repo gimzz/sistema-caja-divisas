@@ -22,14 +22,14 @@ export default defineEventHandler(async (event): Promise<{ items: CustomerDirect
       phone,
       notes,
       created_at,
-      banknotes (
+      banknotes!banknotes_customer_id_fkey (
         id,
         serial_number,
         denomination,
         status,
         received_at,
         transaction_id,
-        transaction:transactions (
+        transaction:transactions!banknotes_transaction_id_fkey (
           transaction_type
         )
       )

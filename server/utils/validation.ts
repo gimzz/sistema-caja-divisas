@@ -186,7 +186,11 @@ export const createSaleSchema = z
 export const createUsdPurchaseSchema = z
   .object({
     amountVes: z.coerce.number().positive('El monto en Bs.D debe ser mayor a 0.').multipleOf(0.01),
+    commissionVes: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
     amountUsd: z.coerce.number().positive('El monto en USD debe ser mayor a 0.').multipleOf(0.01),
+    changeUsd: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    changeVes: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    changeBanknoteIds: z.array(z.string().uuid()).optional().default([]),
     appliedRateId: optionalUuidSchema,
     currencyCode: z.enum(['EUR', 'USDT']).nullable().optional(),
     rateValue: z.coerce.number().positive().nullable().optional(),
@@ -208,12 +212,20 @@ export const createUsdPurchaseSchema = z
       })
     }
 
+    if (data.changeUsd >= data.amountUsd) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['changeUsd'],
+        message: 'El vuelto en USD debe ser menor al total de billetes USD recibidos.',
+      })
+    }
+
     const sum = data.banknotes.reduce((acc, item) => acc + item.denomination, 0)
     if (Math.round(sum * 100) !== Math.round(data.amountUsd * 100)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['banknotes'],
-        message: `La suma de los billetes ($${sum}) debe coincidir con los USD comprados ($${data.amountUsd}).`,
+        message: `La suma de los billetes recibidos ($${sum}) debe coincidir con el monto bruto en USD ($${data.amountUsd}).`,
       })
     }
 
@@ -227,6 +239,64 @@ export const createUsdPurchaseSchema = z
     }
   })
 
+export const createUsdSaleSchema = z
+  .object({
+    amountUsd: z.coerce.number().positive('El monto en USD entregado debe ser mayor a 0.').multipleOf(0.01),
+    amountVes: z.coerce.number().positive('El monto recibido en Bs.D debe ser mayor a 0.').multipleOf(0.01),
+    commissionVes: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    appliedRateId: optionalUuidSchema,
+    currencyCode: z.enum(['EUR', 'USDT']).nullable().optional(),
+    rateValue: z.coerce.number().positive().nullable().optional(),
+    customerId: optionalUuidSchema,
+    counterpartyFullName: optionalTrimmedString(150),
+    counterpartyPhone: optionalTrimmedString(40),
+    counterpartyNotes: optionalTrimmedString(500),
+    description: optionalTrimmedString(500),
+    spentBanknoteIds: z.array(z.string().uuid()).optional().default([]),
+    changeUsd: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    changeVes: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    changeBanknotes: z.array(banknoteInputSchema).optional().default([]),
+    allowNegativeBalance: z.boolean().optional().default(false),
+    createdAt: optionalIsoDateSchema,
+  })
+  .superRefine((data, ctx) => {
+    if (data.changeUsd >= data.amountUsd) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['changeUsd'],
+        message: 'El vuelto recibido en USD debe ser menor al total de USD entregados.',
+      })
+    }
+
+    if (data.changeBanknotes.length > 0) {
+      if (!data.customerId && !data.counterpartyFullName) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['counterpartyFullName'],
+          message: 'Indica el cliente/cambista para registrar los seriales de los billetes recibidos de vuelto.',
+        })
+      }
+
+      const sum = data.changeBanknotes.reduce((acc, item) => acc + item.denomination, 0)
+      if (Math.round(sum * 100) > Math.round(data.changeUsd * 100)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['changeBanknotes'],
+          message: `La suma de billetes de vuelto ($${sum}) supera el vuelto en USD ($${data.changeUsd}).`,
+        })
+      }
+
+      const uniqueSerials = new Set(data.changeBanknotes.map((b) => b.serialNumber))
+      if (uniqueSerials.size !== data.changeBanknotes.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['changeBanknotes'],
+          message: 'Existen seriales duplicados en los billetes de vuelto.',
+        })
+      }
+    }
+  })
+
 export const createCashOutSchema = z
   .object({
     transactionType: z.enum(['CASH_OUT', 'EXPENSE']).default('CASH_OUT'),
@@ -234,8 +304,11 @@ export const createCashOutSchema = z
     amountUsd: z.coerce.number().min(0).multipleOf(0.01).default(0),
     amountVes: z.coerce.number().min(0).multipleOf(0.01).default(0),
     customerId: optionalUuidSchema,
-    description: z.string().trim().min(3, 'Indica el motivo o descripción de la salida.').max(500),
+    counterpartyFullName: optionalTrimmedString(150),
+    description: z.string().trim().min(2, 'Indica el motivo o descripción de la salida.').max(500),
     spentBanknoteIds: z.array(z.string().uuid()).default([]),
+    changeUsd: z.coerce.number().min(0).multipleOf(0.01).optional().default(0),
+    changeBanknotes: z.array(banknoteInputSchema).optional().default([]),
     allowNegativeBalance: z.boolean().optional().default(false),
     createdAt: optionalIsoDateSchema,
   })
@@ -271,6 +344,48 @@ export const createCashOutSchema = z
         message: 'No puedes marcar billetes como entregados si la salida en USD es 0.',
       })
     }
+
+    if (data.changeUsd > 0) {
+      if (data.spentBanknoteIds.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['changeUsd'],
+          message: 'Solo existe vuelto USD cuando entregas billetes físicos que superan el monto del egreso.',
+        })
+      }
+
+      if (data.changeBanknotes.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['changeBanknotes'],
+          message: `Registra los billetes físicos recibidos de vuelto por $${data.changeUsd.toFixed(2)}.`,
+        })
+      } else {
+        const sum = data.changeBanknotes.reduce((acc, item) => acc + item.denomination, 0)
+        if (Math.round(sum * 100) !== Math.round(data.changeUsd * 100)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['changeBanknotes'],
+            message: `La suma de los billetes de vuelto ($${sum.toFixed(2)}) debe coincidir con el vuelto a recibir ($${data.changeUsd.toFixed(2)}).`,
+          })
+        }
+
+        const uniqueSerials = new Set(data.changeBanknotes.map((b) => b.serialNumber))
+        if (uniqueSerials.size !== data.changeBanknotes.length) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['changeBanknotes'],
+            message: 'Existen números de serial duplicados en los billetes de vuelto.',
+          })
+        }
+      }
+    } else if (data.changeBanknotes.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['changeBanknotes'],
+        message: 'No se pueden registrar billetes de vuelto cuando el vuelto USD es 0.',
+      })
+    }
   })
 
 export const updateTransactionSchema = z
@@ -279,6 +394,7 @@ export const updateTransactionSchema = z
       'SALE',
       'INCOME',
       'USD_PURCHASE',
+      'USD_SALE',
       'EXPENSE',
       'CASH_OUT',
     ]),
@@ -337,3 +453,45 @@ export const createCustomerSchema = z.object({
 })
 
 export const updateCustomerSchema = createCustomerSchema
+
+export const transactionsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(1000).default(10),
+  limit: z.coerce.number().int().min(1).max(1000).optional(),
+  month: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}$/)
+    .optional(),
+  from: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  type: z
+    .enum([
+      'ALL',
+      'INFLOW',
+      'OUTFLOW',
+      'TRANSFERS',
+      'SALE',
+      'INCOME',
+      'USD_PURCHASE',
+      'USD_SALE',
+      'EXPENSE',
+      'CASH_OUT',
+    ])
+    .default('ALL'),
+  paymentMethod: z.enum(['ALL', 'USD_CASH', 'VES_BANK', 'MIXED']).default('ALL'),
+  q: z.string().trim().max(120).optional().default(''),
+})
+
+export type CreateSalePayload = z.infer<typeof createSaleSchema>
+export type CreateCashOutPayload = z.infer<typeof createCashOutSchema>
+export type CreateUsdPurchasePayload = z.infer<typeof createUsdPurchaseSchema>
+export type CreateUsdSalePayload = z.infer<typeof createUsdSaleSchema>

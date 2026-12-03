@@ -6,6 +6,7 @@ import type {
 } from '~/types/database'
 
 const { formatUsd, formatVes, formatDateTime, transactionTypeLabel } = useFormatters()
+const { dataVersion } = useOperationModals()
 
 const searchQuery = ref('')
 const statusFilter = ref<'ALL' | BanknoteStatus>('ALL')
@@ -29,7 +30,7 @@ watch(searchQuery, (value) => {
   }, 220)
 })
 
-const [{ data, pending, refresh }, { data: customersData }] = await Promise.all([
+const [{ data, pending, error: fetchError, refresh }, { data: customersData, refresh: refreshCustomers }] = await Promise.all([
   useFetch<{ items: BanknoteSearchResultDto[]; total: number }>('/api/banknotes/search', {
     query: computed(() => ({
       q: debouncedQuery.value || undefined,
@@ -40,6 +41,17 @@ const [{ data, pending, refresh }, { data: customersData }] = await Promise.all(
   }),
   useFetch<{ items: CustomerDirectoryItemDto[] }>('/api/customers'),
 ])
+
+watch(dataVersion, () => {
+  refresh()
+  refreshCustomers()
+})
+
+const fetchErrorMessage = computed(() => {
+  if (!fetchError.value) return ''
+  const errData = fetchError.value.data as { message?: string } | undefined
+  return errData?.message || fetchError.value.message
+})
 
 function handleSearchInput(event: Event) {
   const input = event.target as HTMLInputElement
@@ -176,9 +188,21 @@ const filterOptions: Array<{ value: 'ALL' | BanknoteStatus; label: string }> = [
       </p>
     </section>
 
+    <!-- Error state -->
+    <div
+      v-if="fetchError"
+      class="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200"
+    >
+      <p class="font-bold">Error al consultar los billetes.</p>
+      <p class="mt-1">{{ fetchErrorMessage }}</p>
+      <button type="button" class="btn-secondary mt-3 text-xs" @click="refresh()">
+        Reintentar
+      </button>
+    </div>
+
     <!-- Empty state -->
     <div
-      v-if="!pending && (!data || data.items.length === 0)"
+      v-else-if="!pending && (!data || data.items.length === 0)"
       class="card py-10 text-center text-sm text-slate-500 dark:text-slate-400"
     >
       No se encontraron billetes con los criterios de búsqueda actuales.

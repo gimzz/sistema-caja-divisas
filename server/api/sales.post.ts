@@ -1,5 +1,6 @@
 import { createError, defineEventHandler, readBody } from 'h3'
 import { requireAuthenticatedSupabase, handleSupabaseError } from '../utils/supabase'
+import { executeSaleFallback, isRpcSignatureOrCacheError } from '../utils/transactionFallback'
 import { createSaleSchema } from '../utils/validation'
 
 export default defineEventHandler(async (event) => {
@@ -41,6 +42,13 @@ export default defineEventHandler(async (event) => {
   })
 
   if (error) {
+    if (isRpcSignatureOrCacheError(error)) {
+      const fallbackResult = await executeSaleFallback(client, payload)
+      return {
+        success: true,
+        result: fallbackResult,
+      }
+    }
     handleSupabaseError(error)
   }
 

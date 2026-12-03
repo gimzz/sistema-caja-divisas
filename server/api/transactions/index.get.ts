@@ -1,31 +1,90 @@
-import { defineEventHandler, getQuery } from 'h3'
+import { createError, defineEventHandler, getQuery } from 'h3'
 import { requireAuthenticatedSupabase, handleSupabaseError } from '../../utils/supabase'
+import { transactionsQuerySchema } from '../../utils/validation'
 import type {
+  BanknoteDenomination,
+  BanknoteStatus,
   CurrencyCode,
+  PaginatedTransactionsResponse,
   PaymentMethod,
+  TransactionBanknoteBadgeDto,
   TransactionDetailDto,
   TransactionType,
 } from '../../../app/types/database'
 
-const VALID_TYPES = new Set<TransactionType>([
-  'SALE',
-  'INCOME',
-  'USD_PURCHASE',
-  'EXPENSE',
-  'CASH_OUT',
-])
+function normalizeQueryString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
 
-export default defineEventHandler(async (event): Promise<{ items: TransactionDetailDto[]; total: number }> => {
+export default defineEventHandler(async (event): Promise<PaginatedTransactionsResponse> => {
   const { client } = await requireAuthenticatedSupabase(event)
-  const query = getQuery(event)
+  const rawQuery = getQuery(event)
 
-  const month = typeof query.month === 'string' ? query.month.trim() : ''
-  const from = typeof query.from === 'string' ? query.from.trim() : ''
-  const to = typeof query.to === 'string' ? query.to.trim() : ''
-  const typeFilter = typeof query.type === 'string' ? query.type.trim().toUpperCase() : ''
-  const search = typeof query.q === 'string' ? query.q.trim().toLowerCase() : ''
-  const parsedLimit = Number(query.limit ?? 500)
-  const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 1000) : 500
+  const parsed = transactionsQuerySchema.safeParse({
+    page: rawQuery.page ?? 1,
+    pageSize: rawQuery.pageSize ?? rawQuery.limit ?? 10,
+    limit: rawQuery.limit,
+    month: normalizeQueryString(rawQuery.month),
+    from: normalizeQueryString(rawQuery.from),
+    to: normalizeQueryString(rawQuery.to),
+    type: normalizeQueryString(rawQuery.type)?.toUpperCase() ?? 'ALL',
+    paymentMethod: normalizeQueryString(rawQuery.paymentMethod)?.toUpperCase() ?? 'ALL',
+    q: normalizeQueryString(rawQuery.q) ?? '',
+  })
+
+  if (!parsed.success) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Validation Error',
+      message: parsed.error.issues[0]?.message || 'Parámetros de consulta inválidos.',
+    })
+  }
+
+  const { page, pageSize, month, from, to, type, paymentMethod, q } = parsed.data
+  const effectivePageSize = month ? Math.min(parsed.data.limit ?? 1000, 1000) : pageSize
+  const effectivePage = month ? 1 : page
+  const rangeStart = (effectivePage - 1) * effectivePageSize
+  const rangeEnd = rangeStart + effectivePageSize - 1
+
+  // Pre-resolve matching customer IDs & banknote transaction IDs when searching by text/serial
+  let orFilterParts: string[] = []
+  if (q.length > 0) {
+    const escaped = q.replace(/[%_,()]/g, '')
+    const escapedUpper = escaped.toUpperCase()
+
+    if (escaped.length > 0) {
+      const [customersMatch, banknotesMatch] = await Promise.all([
+        client
+          .from('customers')
+          .select('id')
+          .ilike('full_name', `%${escaped}%`)
+          .limit(100),
+        client
+          .from('banknotes')
+          .select('transaction_id, spent_transaction_id')
+          .ilike('serial_number', `%${escapedUpper}%`)
+          .limit(200),
+      ])
+
+      orFilterParts.push(`description.ilike.%${escaped}%`)
+
+      const matchingCustomerIds = (customersMatch.data ?? []).map((c) => c.id)
+      if (matchingCustomerIds.length > 0) {
+        orFilterParts.push(`customer_id.in.(${matchingCustomerIds.join(',')})`)
+      }
+
+      const matchingTxIdSet = new Set<string>()
+      for (const note of banknotesMatch.data ?? []) {
+        if (note.transaction_id) matchingTxIdSet.add(note.transaction_id)
+        if (note.spent_transaction_id) matchingTxIdSet.add(note.spent_transaction_id)
+      }
+      if (matchingTxIdSet.size > 0) {
+        orFilterParts.push(`id.in.(${Array.from(matchingTxIdSet).join(',')})`)
+      }
+    }
+  }
 
   let dbQuery = client
     .from('transactions')
@@ -43,14 +102,14 @@ export default defineEventHandler(async (event): Promise<{ items: TransactionDet
       description,
       created_at,
       customer:customers(full_name),
-      applied_rate:exchange_rates(id, currency_code, rate_value)
+      applied_rate:exchange_rates(id, currency_code, rate_value),
+      received_banknotes:banknotes!banknotes_transaction_id_fkey(id, serial_number, denomination, status)
     `,
+      { count: 'exact' },
     )
     .order('created_at', { ascending: false })
-    .limit(limit)
 
-  // Filter by YYYY-MM month with a +/- 1 day timezone cushion so client-side local dates are complete
-  if (/^\d{4}-\d{2}$/.test(month)) {
+  if (month) {
     const parts = month.split('-')
     const yearNum = Number(parts[0])
     const monthNum = Number(parts[1])
@@ -58,29 +117,41 @@ export default defineEventHandler(async (event): Promise<{ items: TransactionDet
     const endDate = new Date(Date.UTC(yearNum, monthNum, 1, 23, 59, 59, 999) + 86400000)
     dbQuery = dbQuery.gte('created_at', startDate.toISOString()).lte('created_at', endDate.toISOString())
   } else {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    if (from) {
       dbQuery = dbQuery.gte('created_at', `${from}T00:00:00.000Z`)
     }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    if (to) {
       dbQuery = dbQuery.lte('created_at', `${to}T23:59:59.999Z`)
     }
   }
 
-  if (typeFilter === 'INFLOW') {
+  if (type === 'INFLOW') {
     dbQuery = dbQuery.in('transaction_type', ['SALE', 'INCOME'])
-  } else if (typeFilter === 'OUTFLOW') {
+  } else if (type === 'OUTFLOW') {
     dbQuery = dbQuery.in('transaction_type', ['EXPENSE', 'CASH_OUT'])
-  } else if (VALID_TYPES.has(typeFilter as TransactionType)) {
-    dbQuery = dbQuery.eq('transaction_type', typeFilter as TransactionType)
+  } else if (type === 'TRANSFERS') {
+    dbQuery = dbQuery.in('transaction_type', ['USD_PURCHASE', 'USD_SALE'])
+  } else if (type !== 'ALL') {
+    dbQuery = dbQuery.eq('transaction_type', type as TransactionType)
   }
 
-  const { data, error } = await dbQuery
+  if (paymentMethod !== 'ALL') {
+    dbQuery = dbQuery.eq('payment_method', paymentMethod as PaymentMethod)
+  }
+
+  if (orFilterParts.length > 0) {
+    dbQuery = dbQuery.or(orFilterParts.join(','))
+  }
+
+  dbQuery = dbQuery.range(rangeStart, rangeEnd)
+
+  const { data, count, error } = await dbQuery
 
   if (error) {
     handleSupabaseError(error)
   }
 
-  let items: TransactionDetailDto[] = (data ?? []).map((tx) => {
+  const items: TransactionDetailDto[] = (data ?? []).map((tx) => {
     const customerRel = tx.customer as { full_name: string } | { full_name: string }[] | null
     const customerName = Array.isArray(customerRel)
       ? (customerRel[0]?.full_name ?? null)
@@ -91,6 +162,14 @@ export default defineEventHandler(async (event): Promise<{ items: TransactionDet
       | { id: string; currency_code: CurrencyCode; rate_value: number | string }[]
       | null
     const rateObj = Array.isArray(rateRel) ? (rateRel[0] ?? null) : rateRel
+
+    const rawNotes = Array.isArray(tx.received_banknotes) ? tx.received_banknotes : []
+    const banknotes: TransactionBanknoteBadgeDto[] = rawNotes.map((n) => ({
+      id: n.id,
+      serialNumber: n.serial_number,
+      denomination: n.denomination as BanknoteDenomination,
+      status: n.status as BanknoteStatus,
+    }))
 
     return {
       id: tx.id,
@@ -112,19 +191,18 @@ export default defineEventHandler(async (event): Promise<{ items: TransactionDet
             rateValue: Number(rateObj.rate_value),
           }
         : null,
+      banknotes,
     }
   })
 
-  if (search.length > 0) {
-    items = items.filter(
-      (item) =>
-        (item.description && item.description.toLowerCase().includes(search)) ||
-        (item.customerName && item.customerName.toLowerCase().includes(search)),
-    )
-  }
+  const total = count ?? items.length
+  const totalPages = Math.max(1, Math.ceil(total / effectivePageSize))
 
   return {
     items,
-    total: items.length,
+    total,
+    page: effectivePage,
+    pageSize: effectivePageSize,
+    totalPages,
   }
 })

@@ -2,6 +2,7 @@
 import type {
   CustomerDirectoryItemDto,
   ExchangeRateHistoryItemDto,
+  PaginatedTransactionsResponse,
   TransactionDetailDto,
   TransactionType,
 } from '~/types/database'
@@ -10,12 +11,14 @@ const {
   formatUsd,
   formatVes,
   formatRate,
-  formatDateTime,
   formatTimeOnly,
   toLocalDateKey,
   transactionTypeLabel,
   paymentMethodLabel,
 } = useFormatters()
+const { dataVersion, openIncomeModal, openExpenseModal, openTransferModal } = useOperationModals()
+
+const historyPanelRef = ref<{ refresh: () => Promise<void> } | null>(null)
 
 const now = new Date()
 const currentYear = ref(now.getFullYear())
@@ -23,13 +26,7 @@ const currentMonth = ref(now.getMonth()) // 0-11
 const selectedDateKey = ref(toLocalDateKey(now))
 const viewMode = ref<'calendar' | 'list'>('calendar')
 
-// List filter controls
-const filterFrom = ref('')
-const filterTo = ref('')
-const filterType = ref<'ALL' | 'INFLOW' | 'OUTFLOW' | 'USD_PURCHASE'>('ALL')
-const filterSearch = ref('')
-
-// CRUD modals state
+// CRUD modals state (for calendar day detail)
 const editingTransaction = ref<TransactionDetailDto | null>(null)
 const deletingTransaction = ref<TransactionDetailDto | null>(null)
 const isDeleting = ref(false)
@@ -44,24 +41,21 @@ const monthLabel = computed(() => {
   return new Intl.DateTimeFormat('es-VE', { month: 'long', year: 'numeric' }).format(date)
 })
 
-const [{ data: txData, pending, refresh: refreshTransactions }, { data: customersData }, { data: ratesData }] =
+const [{ data: txData, refresh: refreshTransactions }, { data: customersData, refresh: refreshCustomers }, { data: ratesData, refresh: refreshRates }] =
   await Promise.all([
-    useFetch<{ items: TransactionDetailDto[]; total: number }>('/api/transactions', {
-      query: computed(() =>
-        viewMode.value === 'calendar'
-          ? { month: monthParam.value, limit: 1000 }
-          : {
-              from: filterFrom.value || undefined,
-              to: filterTo.value || undefined,
-              type: filterType.value === 'ALL' ? undefined : filterType.value,
-              q: filterSearch.value.trim() || undefined,
-              limit: 500,
-            },
-      ),
+    useFetch<PaginatedTransactionsResponse>('/api/transactions', {
+      query: computed(() => ({ month: monthParam.value, limit: 1000 })),
     }),
     useFetch<{ items: CustomerDirectoryItemDto[] }>('/api/customers'),
     useFetch<{ items: ExchangeRateHistoryItemDto[] }>('/api/exchange-rates'),
   ])
+
+watch(dataVersion, () => {
+  refreshTransactions()
+  refreshCustomers()
+  refreshRates()
+  historyPanelRef.value?.refresh()
+})
 
 function isInflowType(type: TransactionType) {
   return type === 'SALE' || type === 'INCOME'
@@ -82,7 +76,9 @@ interface DaySummary {
   outflowVes: number
   purchaseUsd: number
   purchaseVes: number
-  purchaseCount: number
+  saleUsd: number
+  saleVes: number
+  transferCount: number
   transactions: TransactionDetailDto[]
 }
 
@@ -97,7 +93,6 @@ const transactionsByDate = computed(() => {
   return map
 })
 
-// Transactions strictly inside currentYear + currentMonth
 const currentMonthTransactions = computed(() => {
   const prefix = monthParam.value
   return (txData.value?.items ?? []).filter((tx) => toLocalDateKey(tx.createdAt).startsWith(prefix))
@@ -110,7 +105,9 @@ const monthStats = computed(() => {
   let outflowVes = 0
   let purchaseUsd = 0
   let purchaseVes = 0
-  let purchaseCount = 0
+  let saleUsd = 0
+  let saleVes = 0
+  let transferCount = 0
 
   for (const tx of currentMonthTransactions.value) {
     if (isInflowType(tx.transactionType)) {
@@ -120,9 +117,13 @@ const monthStats = computed(() => {
       outflowUsd += tx.amountUsd
       outflowVes += tx.amountVes
     } else if (tx.transactionType === 'USD_PURCHASE') {
-      purchaseUsd += tx.amountUsd
-      purchaseVes += tx.amountVes
-      purchaseCount += 1
+      purchaseUsd += Math.max(0, tx.amountUsd - tx.changeUsd)
+      purchaseVes += tx.amountVes + tx.changeVes
+      transferCount += 1
+    } else if (tx.transactionType === 'USD_SALE') {
+      saleUsd += Math.max(0, tx.amountUsd - tx.changeUsd)
+      saleVes += Math.max(0, tx.amountVes - tx.changeVes)
+      transferCount += 1
     }
   }
 
@@ -133,7 +134,9 @@ const monthStats = computed(() => {
     outflowVes,
     purchaseUsd,
     purchaseVes,
-    purchaseCount,
+    saleUsd,
+    saleVes,
+    transferCount,
   }
 })
 
@@ -142,7 +145,6 @@ const weekDays = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom']
 const calendarCells = computed<DaySummary[]>(() => {
   const firstDayOfMonth = new Date(currentYear.value, currentMonth.value, 1)
   const daysInMonth = new Date(currentYear.value, currentMonth.value + 1, 0).getDate()
-  // Monday = 0 ... Sunday = 6
   const startWeekday = (firstDayOfMonth.getDay() + 6) % 7
   const todayKey = toLocalDateKey(new Date())
 
@@ -162,7 +164,9 @@ const calendarCells = computed<DaySummary[]>(() => {
     let outflowVes = 0
     let purchaseUsd = 0
     let purchaseVes = 0
-    let purchaseCount = 0
+    let saleUsd = 0
+    let saleVes = 0
+    let transferCount = 0
 
     for (const tx of dayTxs) {
       if (isInflowType(tx.transactionType)) {
@@ -172,9 +176,13 @@ const calendarCells = computed<DaySummary[]>(() => {
         outflowUsd += tx.amountUsd
         outflowVes += tx.amountVes
       } else if (tx.transactionType === 'USD_PURCHASE') {
-        purchaseUsd += tx.amountUsd
-        purchaseVes += tx.amountVes
-        purchaseCount += 1
+        purchaseUsd += Math.max(0, tx.amountUsd - tx.changeUsd)
+        purchaseVes += tx.amountVes + tx.changeVes
+        transferCount += 1
+      } else if (tx.transactionType === 'USD_SALE') {
+        saleUsd += Math.max(0, tx.amountUsd - tx.changeUsd)
+        saleVes += Math.max(0, tx.amountVes - tx.changeVes)
+        transferCount += 1
       }
     }
 
@@ -189,7 +197,9 @@ const calendarCells = computed<DaySummary[]>(() => {
       outflowVes,
       purchaseUsd,
       purchaseVes,
-      purchaseCount,
+      saleUsd,
+      saleVes,
+      transferCount,
       transactions: dayTxs,
     })
   }
@@ -255,6 +265,8 @@ function txBadgeClass(type: TransactionType): string {
       return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
     case 'USD_PURCHASE':
       return 'bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300'
+    case 'USD_SALE':
+      return 'bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-300'
     case 'CASH_OUT':
     case 'EXPENSE':
       return 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
@@ -288,10 +300,10 @@ async function confirmDeleteTransaction() {
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0">
         <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">
-          Calendario e Historial
+          Calendario y Movimientos
         </h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Revisa ingresos, egresos y compras de dólares por fecha, y edita o elimina cualquier movimiento.
+          Revisa ingresos, egresos y transferencias entre cuentas por fecha, o explora el historial completo con paginación y filtros.
         </p>
       </div>
 
@@ -318,7 +330,7 @@ async function confirmDeleteTransaction() {
           "
           @click="viewMode = 'list'"
         >
-          Lista y Filtros
+          Lista Paginada
         </button>
       </div>
     </div>
@@ -355,13 +367,17 @@ async function confirmDeleteTransaction() {
 
         <div class="card border-blue-200 bg-blue-50/60 py-3.5 dark:border-blue-500/30 dark:bg-blue-500/10">
           <p class="text-xs font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
-            Compras de USD ({{ monthStats.purchaseCount }})
+            Transferencias ({{ monthStats.transferCount }})
           </p>
           <p class="mt-1 text-xl font-extrabold text-blue-900 dark:text-blue-200">
-            {{ formatUsd(monthStats.purchaseUsd) }}
+            +{{ formatUsd(monthStats.purchaseUsd) }}
+            <span v-if="monthStats.saleUsd > 0" class="text-sm font-bold text-cyan-700 dark:text-cyan-300">
+              / -{{ formatUsd(monthStats.saleUsd) }}
+            </span>
           </p>
           <p class="text-xs font-semibold text-blue-700 dark:text-blue-300">
-            Pagados: {{ formatVes(monthStats.purchaseVes) }}
+            Compra: {{ formatVes(monthStats.purchaseVes) }}
+            <span v-if="monthStats.saleVes > 0"> · Venta: {{ formatVes(monthStats.saleVes) }}</span>
           </p>
         </div>
       </div>
@@ -394,7 +410,7 @@ async function confirmDeleteTransaction() {
             <span class="h-2.5 w-2.5 rounded-full bg-rose-500" /> Egresos
           </span>
           <span class="inline-flex items-center gap-1.5">
-            <span class="h-2.5 w-2.5 rounded-full bg-blue-500" /> Compra USD
+            <span class="h-2.5 w-2.5 rounded-full bg-blue-500" /> Transferencias
           </span>
         </div>
 
@@ -439,7 +455,6 @@ async function confirmDeleteTransaction() {
               </span>
             </div>
 
-            <!-- Compact indicators for iPhone + labels for desktop -->
             <div class="mt-1 flex w-full flex-col gap-0.5">
               <!-- Mobile dots -->
               <div class="flex flex-wrap gap-1 sm:hidden">
@@ -452,7 +467,7 @@ async function confirmDeleteTransaction() {
                   class="h-2 w-2 rounded-full bg-rose-500"
                 />
                 <span
-                  v-if="cell.purchaseCount > 0"
+                  v-if="cell.transferCount > 0"
                   class="h-2 w-2 rounded-full bg-blue-500"
                 />
               </div>
@@ -474,10 +489,16 @@ async function confirmDeleteTransaction() {
                   {{ cell.outflowVes > 0 ? `Bs.${Math.round(cell.outflowVes)}` : '' }}
                 </span>
                 <span
-                  v-if="cell.purchaseCount > 0"
+                  v-if="cell.purchaseUsd > 0"
                   class="truncate rounded bg-blue-100/80 px-1 py-0.5 text-[10px] font-bold text-blue-800 dark:bg-blue-500/20 dark:text-blue-300"
                 >
                   Compra ${{ cell.purchaseUsd.toFixed(0) }}
+                </span>
+                <span
+                  v-if="cell.saleUsd > 0"
+                  class="truncate rounded bg-cyan-100/80 px-1 py-0.5 text-[10px] font-bold text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-300"
+                >
+                  Venta ${{ cell.saleUsd.toFixed(0) }}
                 </span>
               </div>
             </div>
@@ -498,24 +519,27 @@ async function confirmDeleteTransaction() {
           </div>
 
           <div class="flex flex-wrap gap-2">
-            <NuxtLink
-              :to="{ path: '/sales/new', query: { date: selectedDateKey } }"
+            <button
+              type="button"
               class="btn-primary min-h-[38px] px-3 py-1.5 text-xs"
+              @click="openIncomeModal({ date: selectedDateKey })"
             >
               + Ingreso
-            </NuxtLink>
-            <NuxtLink
-              :to="{ path: '/cash-out/new', query: { date: selectedDateKey } }"
+            </button>
+            <button
+              type="button"
               class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
+              @click="openExpenseModal({ date: selectedDateKey })"
             >
               − Egreso
-            </NuxtLink>
-            <NuxtLink
-              :to="{ path: '/usd-purchase/new', query: { date: selectedDateKey } }"
+            </button>
+            <button
+              type="button"
               class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
+              @click="openTransferModal({ date: selectedDateKey })"
             >
-              Comprar USD
-            </NuxtLink>
+              ⇄ Transferencia
+            </button>
           </div>
         </div>
 
@@ -551,14 +575,28 @@ async function confirmDeleteTransaction() {
                   {{ tx.description }}
                 </p>
 
-                <!-- Highlighted exchange rate info for USD purchases or rate-linked ops -->
                 <div
                   v-if="tx.transactionType === 'USD_PURCHASE'"
                   class="mt-1 inline-flex flex-wrap items-center gap-2 rounded-xl bg-blue-100/70 px-2.5 py-1 text-xs font-bold text-blue-900 dark:bg-blue-500/20 dark:text-blue-200"
                 >
-                  <span>Adquiridos: {{ formatUsd(tx.amountUsd) }}</span>
+                  <span>Recibidos: {{ formatUsd(tx.amountUsd) }}</span>
                   <span>·</span>
-                  <span>Pagados: {{ formatVes(tx.amountVes) }}</span>
+                  <span>Enviados: {{ formatVes(tx.amountVes) }}</span>
+                  <template v-if="tx.appliedRate">
+                    <span>·</span>
+                    <span>
+                      Tasa {{ tx.appliedRate.currencyCode }}: {{ formatRate(tx.appliedRate.rateValue) }} Bs.D
+                    </span>
+                  </template>
+                </div>
+
+                <div
+                  v-else-if="tx.transactionType === 'USD_SALE'"
+                  class="mt-1 inline-flex flex-wrap items-center gap-2 rounded-xl bg-cyan-100/70 px-2.5 py-1 text-xs font-bold text-cyan-900 dark:bg-cyan-500/20 dark:text-cyan-200"
+                >
+                  <span>Entregados: {{ formatUsd(tx.amountUsd) }}</span>
+                  <span>·</span>
+                  <span>Recibidos: {{ formatVes(tx.amountVes) }}</span>
                   <template v-if="tx.appliedRate">
                     <span>·</span>
                     <span>
@@ -586,35 +624,43 @@ async function confirmDeleteTransaction() {
                     v-if="tx.amountVes > 0"
                     class="text-sm font-bold"
                     :class="
-                      isInflowType(tx.transactionType)
-                        ? 'text-slate-900 dark:text-slate-100'
+                      isInflowType(tx.transactionType) || tx.transactionType === 'USD_SALE'
+                        ? 'text-emerald-700 dark:text-emerald-300'
                         : 'text-rose-600 dark:text-rose-400'
                     "
                   >
-                    {{ isInflowType(tx.transactionType) ? '+' : '-' }} {{ formatVes(tx.amountVes) }}
+                    {{ isInflowType(tx.transactionType) || tx.transactionType === 'USD_SALE' ? '+' : '-' }}
+                    {{ formatVes(tx.amountVes) }}
                   </p>
                   <p
                     v-if="tx.changeUsd > 0 || tx.changeVes > 0"
                     class="text-[11px] font-semibold text-amber-600 dark:text-amber-400"
                   >
                     Vuelto:
-                    <span v-if="tx.changeUsd > 0">-{{ formatUsd(tx.changeUsd) }}</span>
+                    <span v-if="tx.changeUsd > 0">
+                      {{
+                        tx.transactionType === 'USD_SALE' ||
+                        tx.transactionType === 'EXPENSE' ||
+                        tx.transactionType === 'CASH_OUT'
+                          ? '+'
+                          : '-'
+                      }}{{ formatUsd(tx.changeUsd) }}
+                    </span>
                     <span v-if="tx.changeVes > 0" class="ml-1">-{{ formatVes(tx.changeVes) }}</span>
                   </p>
                 </div>
 
-                <!-- Edit & Delete actions -->
                 <div class="flex items-center gap-1.5">
                   <button
                     type="button"
-                    class="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    class="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     @click="editingTransaction = tx"
                   >
                     Editar
                   </button>
                   <button
                     type="button"
-                    class="rounded-xl bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300"
+                    class="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300"
                     @click="deletingTransaction = tx; deleteError = null"
                   >
                     Eliminar
@@ -628,144 +674,20 @@ async function confirmDeleteTransaction() {
     </template>
 
     <!-- ================================================================ -->
-    <!-- LIST & DATE FILTER MODE                                          -->
+    <!-- PAGINATED & FILTERABLE FULL LIST MODE                            -->
     <!-- ================================================================ -->
-    <template v-else>
-      <section class="card space-y-4">
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Desde
-            </label>
-            <input v-model="filterFrom" type="date" class="field-input py-2.5 text-sm">
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Hasta
-            </label>
-            <input v-model="filterTo" type="date" class="field-input py-2.5 text-sm">
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Tipo
-            </label>
-            <select v-model="filterType" class="field-input py-2.5 text-sm">
-              <option value="ALL">Todos los movimientos</option>
-              <option value="INFLOW">Solo Ingresos / Ventas</option>
-              <option value="OUTFLOW">Solo Egresos / Salidas</option>
-              <option value="USD_PURCHASE">Solo Compras de USD</option>
-            </select>
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Buscar
-            </label>
-            <input
-              v-model="filterSearch"
-              type="text"
-              placeholder="Cliente o descripción..."
-              class="field-input py-2.5 text-sm"
-            >
-          </div>
-        </div>
+    <TransactionsHistoryPanel
+      v-else
+      ref="historyPanelRef"
+      title="Historial Completo de Movimientos"
+      :default-page-size="20"
+      :compact-filters-default="false"
+      :customers="customersData?.items ?? []"
+      :exchange-rates="ratesData?.items ?? []"
+      @mutated="refreshTransactions()"
+    />
 
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <span>{{ pending ? 'Cargando...' : `${txData?.total ?? 0} movimiento(s) encontrados` }}</span>
-          <button
-            v-if="filterFrom || filterTo || filterType !== 'ALL' || filterSearch"
-            type="button"
-            class="font-bold text-emerald-700 hover:underline dark:text-emerald-400"
-            @click="filterFrom = ''; filterTo = ''; filterType = 'ALL'; filterSearch = ''"
-          >
-            Limpiar filtros
-          </button>
-        </div>
-      </section>
-
-      <div
-        v-if="!pending && (!txData || txData.items.length === 0)"
-        class="card py-10 text-center text-sm text-slate-500 dark:text-slate-400"
-      >
-        No se encontraron movimientos para los filtros seleccionados.
-      </div>
-
-      <div v-else-if="txData" class="space-y-3">
-        <article
-          v-for="tx in txData.items"
-          :key="tx.id"
-          class="card flex flex-wrap items-start justify-between gap-3"
-        >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="rounded-lg px-2.5 py-0.5 text-xs font-bold" :class="txBadgeClass(tx.transactionType)">
-                {{ transactionTypeLabel(tx.transactionType) }}
-              </span>
-              <span class="text-xs font-medium text-slate-500 dark:text-slate-400">
-                {{ paymentMethodLabel(tx.paymentMethod) }} · {{ formatDateTime(tx.createdAt) }}
-              </span>
-            </div>
-            <p class="text-sm font-bold text-slate-900 dark:text-white">
-              {{ tx.customerName || 'Operación de caja / banco' }}
-            </p>
-            <p v-if="tx.description" class="text-xs text-slate-600 dark:text-slate-300">
-              {{ tx.description }}
-            </p>
-            <p
-              v-if="tx.appliedRate"
-              class="text-xs font-semibold text-blue-700 dark:text-blue-300"
-            >
-              Tasa {{ tx.appliedRate.currencyCode }}: {{ formatRate(tx.appliedRate.rateValue) }} Bs.D
-            </p>
-          </div>
-
-          <div class="flex flex-col items-end gap-2">
-            <div class="text-right">
-              <p
-                v-if="tx.amountUsd > 0"
-                class="text-base font-extrabold"
-                :class="
-                  isInflowType(tx.transactionType) || tx.transactionType === 'USD_PURCHASE'
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
-                "
-              >
-                {{ isInflowType(tx.transactionType) || tx.transactionType === 'USD_PURCHASE' ? '+' : '-' }}
-                {{ formatUsd(tx.amountUsd) }}
-              </p>
-              <p
-                v-if="tx.amountVes > 0"
-                class="text-sm font-bold"
-                :class="
-                  isInflowType(tx.transactionType)
-                    ? 'text-slate-900 dark:text-slate-100'
-                    : 'text-rose-600 dark:text-rose-400'
-                "
-              >
-                {{ isInflowType(tx.transactionType) ? '+' : '-' }} {{ formatVes(tx.amountVes) }}
-              </p>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button
-                type="button"
-                class="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                @click="editingTransaction = tx"
-              >
-                Editar
-              </button>
-              <button
-                type="button"
-                class="rounded-xl bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300"
-                @click="deletingTransaction = tx; deleteError = null"
-              >
-                Eliminar
-              </button>
-            </div>
-          </div>
-        </article>
-      </div>
-    </template>
-
-    <!-- Edit & Delete Modals -->
+    <!-- Edit & Delete Modals (Calendar Day Detail) -->
     <EditTransactionModal
       :open="Boolean(editingTransaction)"
       :transaction="editingTransaction"

@@ -101,7 +101,7 @@ async function handleSave() {
       @click.self="!isSaving && emit('close')"
     >
       <div
-        class="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl dark:border-slate-800 dark:bg-slate-900 sm:rounded-3xl sm:p-6"
+        class="max-h-[94dvh] w-full max-w-none overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl dark:border-slate-800 dark:bg-[#0d131c] sm:max-w-2xl sm:rounded-3xl sm:p-7"
       >
         <div class="flex items-start justify-between gap-3">
           <div>
@@ -130,7 +130,8 @@ async function handleSave() {
               <select v-model="transactionType" class="field-input">
                 <option value="SALE">Venta</option>
                 <option value="INCOME">Ingreso directo</option>
-                <option value="USD_PURCHASE">Compra USD</option>
+                <option value="USD_PURCHASE">Compra USD (Bs → $)</option>
+                <option value="USD_SALE">Venta USD ($ → Bs)</option>
                 <option value="EXPENSE">Gasto</option>
                 <option value="CASH_OUT">Salida de Caja</option>
               </select>
@@ -179,7 +180,14 @@ async function handleSave() {
           </div>
 
           <div
-            v-if="transactionType === 'SALE' || transactionType === 'INCOME' || changeUsd > 0 || changeVes > 0"
+            v-if="
+              transactionType === 'SALE' ||
+              transactionType === 'INCOME' ||
+              transactionType === 'USD_PURCHASE' ||
+              transactionType === 'USD_SALE' ||
+              changeUsd > 0 ||
+              changeVes > 0
+            "
             class="grid grid-cols-1 gap-3 sm:grid-cols-2"
           >
             <div>

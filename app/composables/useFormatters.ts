@@ -92,6 +92,8 @@ export function useFormatters() {
         return 'Ingreso'
       case 'USD_PURCHASE':
         return 'Compra USD'
+      case 'USD_SALE':
+        return 'Venta USD'
       case 'EXPENSE':
         return 'Gasto'
       case 'CASH_OUT':
@@ -125,6 +127,14 @@ export function useFormatters() {
     }
   }
 
+  /** Integer-scaled rounding for money (2 decimal places) */
+  const roundMoney2 = (value: number): number =>
+    Number.isFinite(value) ? Math.round((value + Number.EPSILON) * 100) / 100 : 0
+
+  /** Integer-scaled rounding for exchange rates (4 decimal places) */
+  const roundRate4 = (value: number): number =>
+    Number.isFinite(value) ? Math.round((value + Number.EPSILON) * 10000) / 10000 : 0
+
   return {
     formatUsd,
     formatVes,
@@ -133,8 +143,11 @@ export function useFormatters() {
     formatTimeOnly,
     toDateTimeLocalInput,
     dateParamToDateTimeLocal,
+    dateKeyToDateTimeLocal: dateParamToDateTimeLocal,
     dateTimeLocalToIso,
     toLocalDateKey,
+    roundMoney2,
+    roundRate4,
     transactionTypeLabel,
     paymentMethodLabel,
     banknoteStatusLabel,

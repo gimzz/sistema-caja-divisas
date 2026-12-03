@@ -58,6 +58,24 @@ export function handleSupabaseError(error: { code?: string; message?: string; de
     })
   }
 
+  if (error.code === 'PGRST202') {
+    throw createError({
+      statusCode: 503,
+      statusMessage: 'Schema Cache Outdated',
+      message:
+        'La base de datos requiere actualizar sus funciones SQL. Ejecuta supabase/schema.sql en Supabase SQL Editor para sincronizar el caché.',
+    })
+  }
+
+  if (error.code === '23514') {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Constraint Violation',
+      message:
+        'El esquema de base de datos no está actualizado para este tipo de operación. Ejecuta supabase/schema.sql en Supabase SQL Editor.',
+    })
+  }
+
   if (error.code === 'P0001') {
     const raw = error.message ?? 'Error de validación en la base de datos.'
     let friendly = raw
@@ -78,6 +96,12 @@ export function handleSupabaseError(error: { code?: string; message?: string; de
       friendly = 'La suma de los billetes seleccionados supera el monto total en USD.'
     } else if (raw.includes('exceeds change_usd')) {
       friendly = 'La suma de los billetes seleccionados para vuelto supera el vuelto en USD.'
+    } else if (raw.includes('does not match change_usd')) {
+      friendly = 'La suma de los billetes recibidos de vuelto no coincide con el vuelto USD calculado.'
+    } else if (raw.includes('Change banknotes are required')) {
+      friendly = 'Debes registrar los billetes físicos recibidos de vuelto para completar este egreso.'
+    } else if (raw.includes('Expected change_usd')) {
+      friendly = 'El vuelto USD calculado no coincide con la diferencia entre los billetes entregados y el egreso.'
     } else if (raw.includes('not currently IN_HAND')) {
       friendly = 'Uno o más billetes seleccionados ya no se encuentran En Caja.'
     } else if (raw.includes('A customer is required')) {

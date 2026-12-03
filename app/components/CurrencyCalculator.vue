@@ -21,6 +21,7 @@ const selectedCurrency = ref<CurrencyCode>('USDT')
 const customRateInput = ref<string>('')
 const isSavingRate = ref(false)
 const isSyncing = ref(false)
+const ratesManagerOpen = ref(false)
 const syncedMeta = ref<Record<CurrencyCode, SyncedCurrencyRateDto | null>>({
   EUR: null,
   USDT: null,
@@ -199,6 +200,13 @@ async function saveCurrentRate() {
           <span :class="isSyncing ? 'animate-spin' : ''">↻</span>
           {{ isSyncing ? 'Sincronizando...' : 'Sincronizar BCV / USDT' }}
         </button>
+        <button
+          type="button"
+          class="btn-secondary min-h-[40px] px-3 py-1.5 text-xs"
+          @click="ratesManagerOpen = true"
+        >
+          Editar / Historial
+        </button>
 
         <!-- Currency toggle -->
         <div class="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
@@ -371,5 +379,11 @@ async function saveCurrentRate() {
         </NuxtLink>
       </div>
     </div>
+
+    <ExchangeRatesManagerModal
+      :open="ratesManagerOpen"
+      @close="ratesManagerOpen = false"
+      @updated="syncedMeta = { EUR: null, USDT: null }; emit('rateSaved')"
+    />
   </section>
 </template>

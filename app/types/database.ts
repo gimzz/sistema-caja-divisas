@@ -2,11 +2,10 @@ export type CurrencyCode = 'EUR' | 'USDT'
 
 export type TransactionType =
   | 'SALE'
+  | 'INCOME'
   | 'USD_PURCHASE'
   | 'EXPENSE'
   | 'CASH_OUT'
-  | 'OPENING_BALANCE'
-  | 'ADJUSTMENT'
 
 export type PaymentMethod = 'USD_CASH' | 'VES_BANK' | 'MIXED'
 
@@ -87,6 +86,7 @@ export interface BanknoteInputDto {
 }
 
 export interface CreateSaleDto {
+  transactionType?: 'SALE' | 'INCOME'
   paymentMethod: PaymentMethod
   amountUsd: number
   amountVes: number
@@ -100,6 +100,7 @@ export interface CreateSaleDto {
   appliedRateId?: string | null
   description?: string | null
   banknotes: BanknoteInputDto[]
+  createdAt?: string | null
 }
 
 export interface CreateUsdPurchaseDto {
@@ -115,15 +116,7 @@ export interface CreateUsdPurchaseDto {
   description?: string | null
   banknotes: BanknoteInputDto[]
   allowNegativeBalance?: boolean
-}
-
-export interface CreateOpeningBalanceDto {
-  transactionType: 'OPENING_BALANCE' | 'ADJUSTMENT'
-  amountVes: number
-  amountUsd: number
-  description?: string | null
-  customerId?: string | null
-  banknotes: BanknoteInputDto[]
+  createdAt?: string | null
 }
 
 export interface CreateCashOutDto {
@@ -135,11 +128,40 @@ export interface CreateCashOutDto {
   description: string
   spentBanknoteIds?: string[]
   allowNegativeBalance?: boolean
+  createdAt?: string | null
+}
+
+export interface UpdateTransactionDto {
+  transactionType: TransactionType
+  paymentMethod: PaymentMethod
+  amountUsd: number
+  amountVes: number
+  changeUsd: number
+  changeVes: number
+  appliedRateId: string | null
+  customerId: string | null
+  description: string | null
+  createdAt: string
+}
+
+export interface UpdateBanknoteDto {
+  serialNumber: string
+  denomination: BanknoteDenomination
+  customerId: string
+  status: BanknoteStatus
+  receivedAt?: string
 }
 
 export interface CreateExchangeRateDto {
   currencyCode: CurrencyCode
   rateValue: number
+  recordedAt?: string | null
+}
+
+export interface UpdateExchangeRateDto {
+  currencyCode: CurrencyCode
+  rateValue: number
+  recordedAt?: string | null
 }
 
 export interface UpdateBanknoteStatusDto {
@@ -152,7 +174,19 @@ export interface CreateCustomerDto {
   notes?: string | null
 }
 
-export interface RecentTransactionDto {
+export interface UpdateCustomerDto {
+  fullName: string
+  phone?: string | null
+  notes?: string | null
+}
+
+export interface AppliedRateSummaryDto {
+  id: string
+  currencyCode: CurrencyCode
+  rateValue: number
+}
+
+export interface TransactionDetailDto {
   id: string
   transactionType: TransactionType
   paymentMethod: PaymentMethod
@@ -162,11 +196,23 @@ export interface RecentTransactionDto {
   changeVes: number
   description: string | null
   createdAt: string
+  customerId: string | null
   customerName: string | null
+  appliedRateId: string | null
+  appliedRate: AppliedRateSummaryDto | null
 }
+
+export type RecentTransactionDto = TransactionDetailDto
 
 export interface RateSnapshotDto {
   id: string
+  rateValue: number
+  recordedAt: string
+}
+
+export interface ExchangeRateHistoryItemDto {
+  id: string
+  currencyCode: CurrencyCode
   rateValue: number
   recordedAt: string
 }
@@ -410,9 +456,12 @@ export type Database = {
           p_change_usd?: number
           p_change_ves?: number
           p_change_banknote_ids?: string[]
+          p_transaction_type?: 'SALE' | 'INCOME'
+          p_created_at?: string | null
         }
         Returns: {
           transaction_id: string
+          transaction_type: 'SALE' | 'INCOME'
           customer_id: string | null
           payment_method: PaymentMethod
           amount_usd: number
@@ -421,6 +470,7 @@ export type Database = {
           change_ves: number
           banknotes_inserted: number
           change_banknotes_spent: number
+          created_at: string
         }
       }
       sp_register_usd_purchase: {
@@ -437,6 +487,7 @@ export type Database = {
           p_description?: string | null
           p_banknotes?: Array<{ serial_number: string; denomination: BanknoteDenomination }>
           p_allow_negative_balance?: boolean
+          p_created_at?: string | null
         }
         Returns: {
           transaction_id: string
@@ -446,24 +497,7 @@ export type Database = {
           amount_usd: number
           banknotes_inserted: number
           new_bank_balance_ves: number
-        }
-      }
-      sp_register_opening_balance: {
-        Args: {
-          p_transaction_type?: 'OPENING_BALANCE' | 'ADJUSTMENT'
-          p_amount_ves?: number
-          p_amount_usd?: number
-          p_description?: string | null
-          p_customer_id?: string | null
-          p_banknotes?: Array<{ serial_number: string; denomination: BanknoteDenomination }>
-        }
-        Returns: {
-          transaction_id: string
-          transaction_type: 'OPENING_BALANCE' | 'ADJUSTMENT'
-          payment_method: PaymentMethod
-          amount_ves: number
-          amount_usd: number
-          banknotes_inserted: number
+          created_at: string
         }
       }
       sp_register_cash_out: {
@@ -476,6 +510,7 @@ export type Database = {
           p_description?: string | null
           p_spent_banknote_ids?: string[]
           p_allow_negative_balance?: boolean
+          p_created_at?: string | null
         }
         Returns: {
           transaction_id: string
@@ -486,6 +521,75 @@ export type Database = {
           banknotes_marked_spent: number
           new_usd_cash_balance: number
           new_bank_balance_ves: number
+          created_at: string
+        }
+      }
+      sp_update_transaction: {
+        Args: {
+          p_transaction_id: string
+          p_transaction_type: TransactionType
+          p_payment_method: PaymentMethod
+          p_amount_usd: number
+          p_amount_ves: number
+          p_change_usd?: number
+          p_change_ves?: number
+          p_applied_rate_id?: string | null
+          p_customer_id?: string | null
+          p_description?: string | null
+          p_created_at?: string | null
+        }
+        Returns: {
+          transaction_id: string
+          transaction_type: TransactionType
+          payment_method: PaymentMethod
+          amount_usd: number
+          amount_ves: number
+          change_usd: number
+          change_ves: number
+          applied_rate_id: string | null
+          customer_id: string | null
+          description: string | null
+          created_at: string
+        }
+      }
+      sp_delete_transaction: {
+        Args: {
+          p_transaction_id: string
+        }
+        Returns: {
+          deleted: boolean
+          transaction_id: string
+          restored_spent_banknotes: number
+        }
+      }
+      sp_update_banknote: {
+        Args: {
+          p_banknote_id: string
+          p_serial_number: string
+          p_denomination: BanknoteDenomination
+          p_customer_id: string
+          p_status: BanknoteStatus
+          p_received_at?: string | null
+        }
+        Returns: {
+          id: string
+          serial_number: string
+          denomination: BanknoteDenomination
+          customer_id: string
+          status: BanknoteStatus
+          received_at: string
+        }
+      }
+      sp_delete_banknote: {
+        Args: {
+          p_banknote_id: string
+        }
+        Returns: {
+          deleted: boolean
+          id: string
+          serial_number: string
+          denomination: BanknoteDenomination
+          parent_transaction_deleted: boolean
         }
       }
     }

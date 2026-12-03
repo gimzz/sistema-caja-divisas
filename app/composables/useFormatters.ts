@@ -43,20 +43,59 @@ export function useFormatters() {
     }).format(date)
   }
 
+  const formatTimeOnly = (iso: string | null | undefined): string => {
+    if (!iso) return '—'
+    const date = new Date(iso)
+    if (Number.isNaN(date.getTime())) return '—'
+    return new Intl.DateTimeFormat('es-VE', {
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date)
+  }
+
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+
+  /** Converts a Date or ISO string into local YYYY-MM-DDTHH:mm for <input type="datetime-local"> */
+  const toDateTimeLocalInput = (value?: Date | string | null): string => {
+    const date = value ? new Date(value) : new Date()
+    if (Number.isNaN(date.getTime())) return toDateTimeLocalInput(new Date())
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  }
+
+  /** Builds a local datetime-local string from a YYYY-MM-DD query param (using current time of day) */
+  const dateParamToDateTimeLocal = (dateStr?: string | null): string => {
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const now = new Date()
+      return `${dateStr}T${pad2(now.getHours())}:${pad2(now.getMinutes())}`
+    }
+    return toDateTimeLocalInput(new Date())
+  }
+
+  /** Converts a local YYYY-MM-DDTHH:mm input value to an ISO UTC string */
+  const dateTimeLocalToIso = (localValue: string | null | undefined): string | null => {
+    if (!localValue) return null
+    const parsed = new Date(localValue)
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString()
+  }
+
+  /** Extracts local YYYY-MM-DD date key from a Date or ISO string */
+  const toLocalDateKey = (value: Date | string): string => {
+    const date = typeof value === 'string' ? new Date(value) : value
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  }
+
   const transactionTypeLabel = (type: TransactionType | null | undefined): string => {
     switch (type) {
       case 'SALE':
         return 'Venta'
+      case 'INCOME':
+        return 'Ingreso'
       case 'USD_PURCHASE':
         return 'Compra USD'
       case 'EXPENSE':
         return 'Gasto'
       case 'CASH_OUT':
         return 'Salida de Caja'
-      case 'OPENING_BALANCE':
-        return 'Saldo Inicial'
-      case 'ADJUSTMENT':
-        return 'Ajuste'
       default:
         return 'Movimiento'
     }
@@ -91,6 +130,11 @@ export function useFormatters() {
     formatVes,
     formatRate,
     formatDateTime,
+    formatTimeOnly,
+    toDateTimeLocalInput,
+    dateParamToDateTimeLocal,
+    dateTimeLocalToIso,
+    toLocalDateKey,
     transactionTypeLabel,
     paymentMethodLabel,
     banknoteStatusLabel,

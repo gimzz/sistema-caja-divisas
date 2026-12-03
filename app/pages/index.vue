@@ -1,16 +1,30 @@
 <script setup lang="ts">
 import {
   ALLOWED_DENOMINATIONS,
+  type CustomerDirectoryItemDto,
   type DashboardSummaryResponse,
+  type ExchangeRateHistoryItemDto,
+  type TransactionDetailDto,
   type TransactionType,
 } from '~/types/database'
 
 const { formatUsd, formatVes, formatDateTime, transactionTypeLabel, paymentMethodLabel } =
   useFormatters()
 
-const { data, pending, error, refresh } = await useFetch<DashboardSummaryResponse>('/api/dashboard')
+const [
+  { data, pending, error, refresh },
+  { data: customersData },
+  { data: ratesData, refresh: refreshRates },
+] = await Promise.all([
+  useFetch<DashboardSummaryResponse>('/api/dashboard'),
+  useFetch<{ items: CustomerDirectoryItemDto[] }>('/api/customers'),
+  useFetch<{ items: ExchangeRateHistoryItemDto[] }>('/api/exchange-rates'),
+])
 
-const openingModalOpen = ref(false)
+const editingTransaction = ref<TransactionDetailDto | null>(null)
+const deletingTransaction = ref<TransactionDetailDto | null>(null)
+const isDeleting = ref(false)
+const deleteError = ref<string | null>(null)
 
 const loadErrorMessage = computed(() => {
   if (!error.value) return ''
@@ -33,12 +47,10 @@ const denominationItems = computed(() =>
 function txBadgeClass(type: TransactionType): string {
   switch (type) {
     case 'SALE':
+    case 'INCOME':
       return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
     case 'USD_PURCHASE':
       return 'bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300'
-    case 'OPENING_BALANCE':
-    case 'ADJUSTMENT':
-      return 'bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300'
     case 'CASH_OUT':
     case 'EXPENSE':
       return 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
@@ -46,7 +58,30 @@ function txBadgeClass(type: TransactionType): string {
 }
 
 function isInflow(type: TransactionType): boolean {
-  return type === 'SALE' || type === 'OPENING_BALANCE' || type === 'ADJUSTMENT'
+  return type === 'SALE' || type === 'INCOME'
+}
+
+async function refreshAll() {
+  await Promise.all([refresh(), refreshRates()])
+}
+
+async function confirmDeleteTransaction() {
+  if (!deletingTransaction.value) return
+  isDeleting.value = true
+  deleteError.value = null
+  try {
+    await $fetch(`/api/transactions/${deletingTransaction.value.id}`, {
+      method: 'DELETE',
+    })
+    deletingTransaction.value = null
+    await refreshAll()
+  } catch (err: unknown) {
+    deleteError.value =
+      (err as { data?: { message?: string }; message?: string })?.data?.message ||
+      'No se pudo eliminar el movimiento.'
+  } finally {
+    isDeleting.value = false
+  }
 }
 </script>
 
@@ -63,18 +98,14 @@ function isInflow(type: TransactionType): boolean {
 
       <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
         <NuxtLink to="/sales/new" class="btn-primary text-xs sm:text-sm">
-          + Nueva Venta
+          + Nuevo Ingreso
         </NuxtLink>
         <NuxtLink to="/cash-out/new" class="btn-secondary text-xs sm:text-sm">
-          − Registrar Salida
+          − Registrar Egreso
         </NuxtLink>
-        <button
-          type="button"
-          class="btn-secondary text-xs sm:text-sm"
-          @click="openingModalOpen = true"
-        >
-          Saldo Inicial
-        </button>
+        <NuxtLink to="/calendar" class="btn-secondary text-xs sm:text-sm">
+          Calendario
+        </NuxtLink>
         <NuxtLink to="/banknotes" class="btn-secondary text-xs sm:text-sm">
           Buscar Serial
         </NuxtLink>
@@ -88,7 +119,7 @@ function isInflow(type: TransactionType): boolean {
     >
       <p class="font-bold">No se pudo cargar el resumen.</p>
       <p class="mt-1">{{ loadErrorMessage }}</p>
-      <button type="button" class="btn-secondary mt-3 text-xs" @click="refresh()">
+      <button type="button" class="btn-secondary mt-3 text-xs" @click="refreshAll()">
         Reintentar
       </button>
     </div>
@@ -120,12 +151,9 @@ function isInflow(type: TransactionType): boolean {
             </span>
           </div>
 
-          <p
-            v-if="data.untrackedUsdCashBalance !== 0"
-            class="mt-2 text-xs text-emerald-100"
-          >
-            Serializados: <strong>{{ formatUsd(data.trackedUsdCashBalance) }}</strong> ·
-            Saldo base sin serial: <strong>{{ formatUsd(data.untrackedUsdCashBalance) }}</strong>
+          <p v-if="data.untrackedUsdCashBalance !== 0" class="mt-2 text-xs text-emerald-100">
+            Con serial: <strong>{{ formatUsd(data.trackedUsdCashBalance) }}</strong> ·
+            Sin serial: <strong>{{ formatUsd(data.untrackedUsdCashBalance) }}</strong>
           </p>
 
           <div
@@ -137,18 +165,17 @@ function isInflow(type: TransactionType): boolean {
           </div>
 
           <div class="mt-4 flex flex-wrap gap-2">
-            <button
-              type="button"
+            <NuxtLink
+              :to="{ path: '/sales/new', query: { method: 'USD_CASH' } }"
               class="inline-flex items-center rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/25"
-              @click="openingModalOpen = true"
             >
-              + Cargar / Ajustar USD
-            </button>
+              + Ingreso USD
+            </NuxtLink>
             <NuxtLink
               to="/cash-out/new"
               class="inline-flex items-center rounded-xl bg-slate-950/25 px-3 py-2 text-xs font-bold text-white transition hover:bg-slate-950/40"
             >
-              Registrar Salida →
+              Registrar Egreso →
             </NuxtLink>
           </div>
         </div>
@@ -169,20 +196,19 @@ function isInflow(type: TransactionType): boolean {
             <button
               type="button"
               class="shrink-0 rounded-xl bg-white/10 px-3 py-1.5 text-xs font-bold text-white hover:bg-white/20"
-              @click="refresh()"
+              @click="refreshAll()"
             >
               Actualizar
             </button>
           </div>
 
           <div class="mt-4 flex flex-wrap gap-2">
-            <button
-              type="button"
+            <NuxtLink
+              :to="{ path: '/sales/new', query: { method: 'VES_BANK' } }"
               class="inline-flex items-center rounded-xl bg-white/10 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/20"
-              @click="openingModalOpen = true"
             >
-              + Cargar / Ajustar Bs.D
-            </button>
+              + Ingreso Bs.D
+            </NuxtLink>
             <NuxtLink
               to="/usd-purchase/new"
               class="inline-flex items-center rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
@@ -203,7 +229,7 @@ function isInflow(type: TransactionType): boolean {
             to="/banknotes"
             class="text-xs font-bold text-emerald-700 hover:underline dark:text-emerald-400"
           >
-            Ver todos los seriales →
+            Gestionar seriales →
           </NuxtLink>
         </div>
 
@@ -235,30 +261,35 @@ function isInflow(type: TransactionType): boolean {
       <CurrencyCalculator
         :bank-balance-ves="data.bankBalanceVes"
         :latest-rates="data.latestRates"
-        @rate-saved="refresh()"
+        @rate-saved="refreshAll()"
       />
 
-      <!-- Recent transactions -->
+      <!-- Recent transactions with direct Edit & Delete -->
       <section class="card space-y-3">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="text-base font-extrabold text-slate-900 dark:text-white">
             Últimos Movimientos
           </h2>
-          <span class="text-xs text-slate-400 dark:text-slate-500">Últimos 12 registros</span>
+          <NuxtLink
+            to="/calendar"
+            class="text-xs font-bold text-emerald-700 hover:underline dark:text-emerald-400"
+          >
+            Ver Calendario e Historial completo →
+          </NuxtLink>
         </div>
 
         <div
           v-if="data.recentTransactions.length === 0"
           class="py-6 text-center text-sm text-slate-400 dark:text-slate-500"
         >
-          Aún no hay transacciones registradas. Puedes cargar tu <strong>Saldo Inicial</strong> o registrar tu primera venta.
+          Aún no hay movimientos registrados. Comienza registrando tu primer <strong>Ingreso</strong> en USD o Bs.D.
         </div>
 
         <div v-else class="divide-y divide-slate-100 dark:divide-slate-800">
           <div
             v-for="tx in data.recentTransactions"
             :key="tx.id"
-            class="flex flex-wrap items-center justify-between gap-2 py-3"
+            class="flex flex-wrap items-center justify-between gap-3 py-3"
           >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
@@ -270,7 +301,7 @@ function isInflow(type: TransactionType): boolean {
                 </span>
               </div>
               <p class="mt-1 truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {{ tx.customerName || 'Operación de caja / banco' }}
+                {{ tx.customerName || 'Ingreso / Movimiento directo' }}
               </p>
               <p v-if="tx.description" class="text-xs text-slate-500 dark:text-slate-400">
                 {{ tx.description }}
@@ -280,49 +311,91 @@ function isInflow(type: TransactionType): boolean {
               </p>
             </div>
 
-            <div class="shrink-0 text-right">
-              <p
-                v-if="tx.amountUsd > 0"
-                class="text-sm font-extrabold"
-                :class="
-                  isInflow(tx.transactionType) || tx.transactionType === 'USD_PURCHASE'
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
-                "
-              >
-                {{ isInflow(tx.transactionType) || tx.transactionType === 'USD_PURCHASE' ? '+' : '-' }}
-                {{ formatUsd(tx.amountUsd) }}
-              </p>
-              <p
-                v-if="tx.amountVes > 0"
-                class="text-sm font-bold"
-                :class="
-                  isInflow(tx.transactionType)
-                    ? 'text-slate-900 dark:text-slate-100'
-                    : 'text-rose-600 dark:text-rose-400'
-                "
-              >
-                {{ isInflow(tx.transactionType) ? '+' : '-' }} {{ formatVes(tx.amountVes) }}
-              </p>
-              <p
-                v-if="tx.changeUsd > 0 || tx.changeVes > 0"
-                class="text-[11px] font-semibold text-amber-600 dark:text-amber-400"
-              >
-                Vuelto:
-                <span v-if="tx.changeUsd > 0">-{{ formatUsd(tx.changeUsd) }}</span>
-                <span v-if="tx.changeVes > 0" class="ml-1">-{{ formatVes(tx.changeVes) }}</span>
-              </p>
+            <div class="flex flex-col items-end gap-1.5">
+              <div class="text-right">
+                <p
+                  v-if="tx.amountUsd > 0"
+                  class="text-sm font-extrabold"
+                  :class="
+                    isInflow(tx.transactionType) || tx.transactionType === 'USD_PURCHASE'
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  "
+                >
+                  {{ isInflow(tx.transactionType) || tx.transactionType === 'USD_PURCHASE' ? '+' : '-' }}
+                  {{ formatUsd(tx.amountUsd) }}
+                </p>
+                <p
+                  v-if="tx.amountVes > 0"
+                  class="text-sm font-bold"
+                  :class="
+                    isInflow(tx.transactionType)
+                      ? 'text-slate-900 dark:text-slate-100'
+                      : 'text-rose-600 dark:text-rose-400'
+                  "
+                >
+                  {{ isInflow(tx.transactionType) ? '+' : '-' }} {{ formatVes(tx.amountVes) }}
+                </p>
+                <p
+                  v-if="tx.changeUsd > 0 || tx.changeVes > 0"
+                  class="text-[11px] font-semibold text-amber-600 dark:text-amber-400"
+                >
+                  Vuelto:
+                  <span v-if="tx.changeUsd > 0">-{{ formatUsd(tx.changeUsd) }}</span>
+                  <span v-if="tx.changeVes > 0" class="ml-1">-{{ formatVes(tx.changeVes) }}</span>
+                </p>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  @click="editingTransaction = tx"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                  Editar
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300"
+                  @click="deletingTransaction = tx; deleteError = null"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  Eliminar
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </section>
     </template>
 
-    <!-- Opening Balance / Adjustment Modal -->
-    <OpeningBalanceModal
-      :open="openingModalOpen"
-      @close="openingModalOpen = false"
-      @saved="refresh()"
+    <!-- Modals -->
+    <EditTransactionModal
+      :open="Boolean(editingTransaction)"
+      :transaction="editingTransaction"
+      :customers="customersData?.items ?? []"
+      :exchange-rates="ratesData?.items ?? []"
+      @close="editingTransaction = null"
+      @saved="refreshAll()"
+    />
+
+    <ConfirmDeleteModal
+      :open="Boolean(deletingTransaction)"
+      title="Eliminar movimiento"
+      :message="
+        deletingTransaction
+          ? `¿Estás seguro de eliminar este movimiento (${transactionTypeLabel(deletingTransaction.transactionType)})? Los saldos en efectivo USD y banco Bs.D se recalcularán automáticamente.`
+          : ''
+      "
+      :is-deleting="isDeleting"
+      :error-message="deleteError"
+      @cancel="deletingTransaction = null; deleteError = null"
+      @confirm="confirmDeleteTransaction"
     />
   </div>
 </template>

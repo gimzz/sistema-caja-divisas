@@ -8,7 +8,8 @@ import type {
 } from '~/types/database'
 
 const route = useRoute()
-const { formatUsd, formatVes, formatRate } = useFormatters()
+const { formatUsd, formatVes, formatRate, dateParamToDateTimeLocal, dateTimeLocalToIso } =
+  useFormatters()
 
 const [{ data: dashboardData, refresh: refreshDashboard }, { data: customersData, refresh: refreshCustomers }] =
   await Promise.all([
@@ -29,6 +30,9 @@ const supplierNotes = ref('')
 const description = ref('')
 const banknotes = ref<BanknoteInputDto[]>([])
 const allowNegativeBalance = ref(false)
+const createdAtLocal = ref(
+  dateParamToDateTimeLocal(typeof route.query.date === 'string' ? route.query.date : null),
+)
 
 const isSyncingRates = ref(false)
 const isSubmitting = ref(false)
@@ -167,6 +171,7 @@ async function handleSubmit() {
         description: description.value.trim() || null,
         banknotes: banknotes.value,
         allowNegativeBalance: allowNegativeBalance.value,
+        createdAt: dateTimeLocalToIso(createdAtLocal.value),
       },
     })
 
@@ -191,7 +196,7 @@ async function handleSubmit() {
           Comprar USD con Banco Bs.D
         </h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Descuenta bolívares del banco, suma efectivo USD a caja y registra cada serial recibido.
+          Descuenta bolívares del banco, suma efectivo USD a caja y registra cada serial en la fecha exacta.
         </p>
       </div>
       <NuxtLink to="/" class="btn-secondary text-sm">Volver</NuxtLink>
@@ -230,6 +235,7 @@ async function handleSubmit() {
       </p>
       <div class="mt-3 flex flex-wrap gap-2">
         <NuxtLink to="/" class="btn-primary text-sm">Ver Resumen</NuxtLink>
+        <NuxtLink to="/calendar" class="btn-secondary text-sm">Ver en Calendario</NuxtLink>
         <button type="button" class="btn-secondary text-sm" @click="successResult = null">
           Nueva compra
         </button>
@@ -237,10 +243,10 @@ async function handleSubmit() {
     </div>
 
     <form class="space-y-5" @submit.prevent="handleSubmit">
-      <!-- Rate & amounts -->
+      <!-- Date, Rate & amounts -->
       <section class="card space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-base font-bold text-slate-900 dark:text-white">Tasa de Cambio y Montos</h2>
+          <h2 class="text-base font-bold text-slate-900 dark:text-white">Fecha, Tasa y Montos</h2>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -268,7 +274,7 @@ async function handleSubmit() {
                 class="rounded-lg px-3.5 py-1.5 text-xs font-bold transition"
                 :class="
                   currencyCode === 'EUR'
-                    ? 'bg-blue-600 text-white dark:bg-blue-500'
+                    ? 'bg-blue-600 text-white dark:bg-blue-500 dark:text-white'
                     : 'text-slate-600 dark:text-slate-300'
                 "
                 @click="currencyCode = 'EUR'"
@@ -277,6 +283,13 @@ async function handleSubmit() {
               </button>
             </div>
           </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            Fecha y hora de la compra de dólares
+          </label>
+          <input v-model="createdAtLocal" type="datetime-local" required class="field-input sm:max-w-xs">
         </div>
 
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">

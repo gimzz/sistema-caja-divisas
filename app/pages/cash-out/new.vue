@@ -6,7 +6,8 @@ import type {
   PaymentMethod,
 } from '~/types/database'
 
-const { formatUsd, formatVes } = useFormatters()
+const route = useRoute()
+const { formatUsd, formatVes, dateParamToDateTimeLocal, dateTimeLocalToIso } = useFormatters()
 
 const [
   { data: dashboardData, refresh: refreshDashboard },
@@ -29,6 +30,9 @@ const description = ref('')
 const spentBanknoteIds = ref<string[]>([])
 const selectedNotesTotal = ref<number>(0)
 const allowNegativeBalance = ref(false)
+const createdAtLocal = ref(
+  dateParamToDateTimeLocal(typeof route.query.date === 'string' ? route.query.date : null),
+)
 
 const isSubmitting = ref(false)
 const errorMessage = ref<string | null>(null)
@@ -119,6 +123,7 @@ async function handleSubmit() {
         description: description.value.trim(),
         spentBanknoteIds: usesUsd.value ? spentBanknoteIds.value : [],
         allowNegativeBalance: allowNegativeBalance.value,
+        createdAt: dateTimeLocalToIso(createdAtLocal.value),
       },
     })
 
@@ -128,7 +133,7 @@ async function handleSubmit() {
   } catch (err: unknown) {
     errorMessage.value =
       (err as { data?: { message?: string }; message?: string })?.data?.message ||
-      'No se pudo registrar la salida de dinero.'
+      'No se pudo registrar el egreso.'
   } finally {
     isSubmitting.value = false
   }
@@ -140,10 +145,10 @@ async function handleSubmit() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">
-          Salidas de Caja y Gastos
+          Egresos, Gastos y Salidas de Caja
         </h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Registra pagos a proveedores, gastos operativos o retiros en USD efectivo o Banco Bs.D.
+          Registra pagos a proveedores, gastos operativos o retiros en USD efectivo o Banco Bs.D con fecha exacta.
         </p>
       </div>
       <NuxtLink to="/" class="btn-secondary text-sm">Volver</NuxtLink>
@@ -174,7 +179,7 @@ async function handleSubmit() {
       v-if="successResult"
       class="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200"
     >
-      <p class="text-base font-extrabold">Salida registrada correctamente</p>
+      <p class="text-base font-extrabold">Egreso registrado correctamente</p>
       <p class="mt-1 text-sm">
         <span v-if="successResult.amountUsd > 0">
           Salida USD: <strong>{{ formatUsd(successResult.amountUsd) }}</strong>
@@ -190,42 +195,54 @@ async function handleSubmit() {
       </p>
       <div class="mt-3 flex flex-wrap gap-2">
         <NuxtLink to="/" class="btn-primary text-sm">Ir al Resumen</NuxtLink>
+        <NuxtLink to="/calendar" class="btn-secondary text-sm">Ver en Calendario</NuxtLink>
         <button type="button" class="btn-secondary text-sm" @click="successResult = null">
-          Registrar otra salida
+          Registrar otro egreso
         </button>
       </div>
     </div>
 
     <form class="space-y-5" @submit.prevent="handleSubmit">
-      <!-- Outflow category & currency -->
+      <!-- Outflow category, custom date & currency -->
       <section class="card space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-base font-bold text-slate-900 dark:text-white">Tipo y Moneda de Salida</h2>
-          <div class="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
-            <button
-              type="button"
-              class="rounded-lg px-3.5 py-1.5 text-xs font-bold transition"
-              :class="
-                transactionType === 'EXPENSE'
-                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
-                  : 'text-slate-600 dark:text-slate-400'
-              "
-              @click="transactionType = 'EXPENSE'"
-            >
-              Gasto / Proveedor
-            </button>
-            <button
-              type="button"
-              class="rounded-lg px-3.5 py-1.5 text-xs font-bold transition"
-              :class="
-                transactionType === 'CASH_OUT'
-                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
-                  : 'text-slate-600 dark:text-slate-400'
-              "
-              @click="transactionType = 'CASH_OUT'"
-            >
-              Retiro de Caja
-            </button>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+              Categoría
+            </label>
+            <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+              <button
+                type="button"
+                class="min-h-[42px] rounded-lg px-3 py-1.5 text-xs font-bold transition"
+                :class="
+                  transactionType === 'EXPENSE'
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-600 dark:text-slate-400'
+                "
+                @click="transactionType = 'EXPENSE'"
+              >
+                Gasto / Proveedor
+              </button>
+              <button
+                type="button"
+                class="min-h-[42px] rounded-lg px-3 py-1.5 text-xs font-bold transition"
+                :class="
+                  transactionType === 'CASH_OUT'
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-600 dark:text-slate-400'
+                "
+                @click="transactionType = 'CASH_OUT'"
+              >
+                Retiro de Caja
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+              Fecha y hora del egreso
+            </label>
+            <input v-model="createdAtLocal" type="datetime-local" required class="field-input py-2.5">
           </div>
         </div>
 
@@ -324,7 +341,7 @@ async function handleSubmit() {
       <section class="card space-y-4">
         <div>
           <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-            Motivo / Descripción de la salida *
+            Motivo / Descripción del egreso *
           </label>
           <input
             v-model="description"
@@ -361,7 +378,7 @@ async function handleSubmit() {
         class="btn-danger w-full py-4 text-base sm:text-lg"
         :disabled="isSubmitting"
       >
-        {{ isSubmitting ? 'Registrando salida...' : 'Confirmar Salida de Dinero' }}
+        {{ isSubmitting ? 'Registrando egreso...' : 'Confirmar Egreso / Salida' }}
       </button>
     </form>
   </div>

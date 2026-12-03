@@ -6,7 +6,8 @@ import type {
   PaymentMethod,
 } from '~/types/database'
 
-const { formatUsd, formatVes } = useFormatters()
+const route = useRoute()
+const { formatUsd, formatVes, dateParamToDateTimeLocal, dateTimeLocalToIso } = useFormatters()
 
 const [{ data: customersData, refresh: refreshCustomers }, { data: inHandNotesData, refresh: refreshInHand }] =
   await Promise.all([
@@ -16,7 +17,21 @@ const [{ data: customersData, refresh: refreshCustomers }, { data: inHandNotesDa
     }),
   ])
 
-const paymentMethod = ref<PaymentMethod>('USD_CASH')
+type IncomeConcept = 'SALE' | 'CAPITAL_BASE' | 'OTHER_INCOME'
+
+const initialMethod: PaymentMethod =
+  route.query.method === 'VES_BANK'
+    ? 'VES_BANK'
+    : route.query.method === 'MIXED'
+      ? 'MIXED'
+      : 'USD_CASH'
+
+const incomeConcept = ref<IncomeConcept>('SALE')
+const transactionType = computed<'SALE' | 'INCOME'>(() =>
+  incomeConcept.value === 'SALE' ? 'SALE' : 'INCOME',
+)
+
+const paymentMethod = ref<PaymentMethod>(initialMethod)
 const amountUsd = ref<number>(0)
 const amountVes = ref<number>(0)
 const customerId = ref<string | null>(null)
@@ -25,6 +40,9 @@ const customerPhone = ref('')
 const customerNotes = ref('')
 const description = ref('')
 const banknotes = ref<BanknoteInputDto[]>([])
+const createdAtLocal = ref(
+  dateParamToDateTimeLocal(typeof route.query.date === 'string' ? route.query.date : null),
+)
 
 // Optional change / vuelto
 const hasChange = ref(false)
@@ -37,6 +55,7 @@ const isSubmitting = ref(false)
 const errorMessage = ref<string | null>(null)
 const successResult = ref<{
   transactionId: string
+  transactionType: 'SALE' | 'INCOME'
   amountUsd: number
   amountVes: number
   changeUsd: number
@@ -52,13 +71,28 @@ const requiresVesBank = computed(
   () => paymentMethod.value === 'VES_BANK' || paymentMethod.value === 'MIXED',
 )
 
+const customerRequired = computed(
+  () => transactionType.value === 'SALE' || banknotes.value.length > 0,
+)
+
 const banknotesSum = computed(() =>
   banknotes.value.reduce((acc, item) => acc + item.denomination, 0),
 )
 
+watch(incomeConcept, (concept) => {
+  errorMessage.value = null
+  if (concept === 'CAPITAL_BASE' && !description.value.trim()) {
+    description.value = 'Ingreso de capital / dinero base a caja o banco'
+  } else if (concept === 'SALE' && description.value === 'Ingreso de capital / dinero base a caja o banco') {
+    description.value = ''
+  }
+})
+
 watch(banknotesSum, (sum) => {
   if (requiresUsdCash.value) {
-    amountUsd.value = sum
+    if (transactionType.value === 'SALE' || sum > amountUsd.value) {
+      amountUsd.value = sum
+    }
   }
 })
 
@@ -80,12 +114,25 @@ watch(paymentMethod, (method) => {
   errorMessage.value = null
   if (method === 'USD_CASH') {
     amountVes.value = 0
-    amountUsd.value = banknotesSum.value
+    if (transactionType.value === 'SALE') amountUsd.value = banknotesSum.value
   } else if (method === 'VES_BANK') {
     amountUsd.value = 0
     banknotes.value = []
   }
 })
+
+function fillOwnerAsOrigin() {
+  const existingOwner = customersData.value?.items.find(
+    (c) => c.fullName.toLowerCase() === 'propietario / caja',
+  )
+  if (existingOwner) {
+    customerId.value = existingOwner.id
+    customerFullName.value = ''
+  } else {
+    customerId.value = null
+    customerFullName.value = 'Propietario / Caja'
+  }
+}
 
 function resetForm() {
   amountUsd.value = 0
@@ -94,7 +141,7 @@ function resetForm() {
   customerFullName.value = ''
   customerPhone.value = ''
   customerNotes.value = ''
-  description.value = ''
+  description.value = incomeConcept.value === 'CAPITAL_BASE' ? 'Ingreso de capital / dinero base a caja o banco' : ''
   banknotes.value = []
   hasChange.value = false
   changeUsd.value = 0
@@ -107,13 +154,18 @@ async function handleSubmit() {
   errorMessage.value = null
   successResult.value = null
 
-  if (!customerId.value && !customerFullName.value.trim()) {
-    errorMessage.value = 'Debes seleccionar un cliente existente o ingresar el nombre del cliente.'
+  if (customerRequired.value && !customerId.value && !customerFullName.value.trim()) {
+    errorMessage.value = 'Debes seleccionar un cliente/origen existente o ingresar un nombre.'
     return
   }
 
-  if (requiresUsdCash.value && banknotes.value.length === 0) {
-    errorMessage.value = 'Debes agregar al menos un billete USD con su serial.'
+  if (requiresUsdCash.value && transactionType.value === 'SALE' && banknotes.value.length === 0) {
+    errorMessage.value = 'Para ventas en USD efectivo debes agregar al menos un billete con su serial.'
+    return
+  }
+
+  if (requiresUsdCash.value && (!Number.isFinite(amountUsd.value) || amountUsd.value <= 0)) {
+    errorMessage.value = 'Ingresa un monto válido en USD mayor a 0.'
     return
   }
 
@@ -128,6 +180,7 @@ async function handleSubmit() {
       success: boolean
       result: {
         transactionId: string
+        transactionType: 'SALE' | 'INCOME'
         amountUsd: number
         amountVes: number
         changeUsd: number
@@ -135,9 +188,10 @@ async function handleSubmit() {
         banknotesInserted: number
         changeBanknotesSpent: number
       }
-    }>('/api/sales', {
+    }>('/api/transactions', {
       method: 'POST',
       body: {
+        transactionType: transactionType.value,
         paymentMethod: paymentMethod.value,
         amountUsd: requiresUsdCash.value ? Number(amountUsd.value) : 0,
         amountVes: requiresVesBank.value ? Number(amountVes.value) : 0,
@@ -150,6 +204,7 @@ async function handleSubmit() {
         customerNotes: customerNotes.value.trim() || null,
         description: description.value.trim() || null,
         banknotes: requiresUsdCash.value ? banknotes.value : [],
+        createdAt: dateTimeLocalToIso(createdAtLocal.value),
       },
     })
 
@@ -159,7 +214,7 @@ async function handleSubmit() {
   } catch (err: unknown) {
     errorMessage.value =
       (err as { data?: { message?: string }; message?: string })?.data?.message ||
-      'Ocurrió un error al registrar la venta.'
+      'Ocurrió un error al registrar el ingreso.'
   } finally {
     isSubmitting.value = false
   }
@@ -170,9 +225,11 @@ async function handleSubmit() {
   <div class="mx-auto max-w-3xl space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">Registrar Venta</h1>
+        <h1 class="text-2xl font-extrabold text-slate-900 dark:text-white">
+          Registrar Ingreso
+        </h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Cobra en efectivo USD, pago móvil / transferencia Bs.D o pago mixto, con control de vuelto.
+          Centraliza toda entrada de dinero al negocio: ventas, capital base en caja/banco u otros ingresos en USD o Bs.D.
         </p>
       </div>
       <NuxtLink to="/" class="btn-secondary text-sm">Volver</NuxtLink>
@@ -183,16 +240,20 @@ async function handleSubmit() {
       v-if="successResult"
       class="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200"
     >
-      <p class="text-base font-extrabold">Venta registrada con éxito</p>
+      <p class="text-base font-extrabold">
+        {{ successResult.transactionType === 'SALE' ? 'Venta registrada con éxito' : 'Ingreso registrado con éxito' }}
+      </p>
       <p class="mt-1 text-sm">
         <span v-if="successResult.amountUsd > 0">
-          Recibido USD: <strong>{{ formatUsd(successResult.amountUsd) }}</strong>
-          ({{ successResult.banknotesInserted }} billetes trazados).
+          Ingreso USD: <strong>{{ formatUsd(successResult.amountUsd) }}</strong>
+          <span v-if="successResult.banknotesInserted > 0">
+            ({{ successResult.banknotesInserted }} billetes trazados)
+          </span>.
         </span>
         <span v-if="successResult.amountVes > 0" class="ml-1">
-          Recibido Banco Bs.D: <strong>{{ formatVes(successResult.amountVes) }}</strong>.
+          Ingreso Banco Bs.D: <strong>{{ formatVes(successResult.amountVes) }}</strong>.
         </span>
-        <span v-if="successResult.changeUsd > 0 || successResult.changeVes > 0" class="block mt-1">
+        <span v-if="successResult.changeUsd > 0 || successResult.changeVes > 0" class="mt-1 block">
           Vuelto entregado:
           <strong v-if="successResult.changeUsd > 0">{{ formatUsd(successResult.changeUsd) }}</strong>
           <strong v-if="successResult.changeVes > 0" class="ml-1">{{ formatVes(successResult.changeVes) }}</strong>
@@ -200,81 +261,139 @@ async function handleSubmit() {
       </p>
       <div class="mt-3 flex flex-wrap gap-2">
         <NuxtLink to="/" class="btn-primary text-sm">Ir al Resumen</NuxtLink>
+        <NuxtLink to="/calendar" class="btn-secondary text-sm">Ver en Calendario</NuxtLink>
         <button type="button" class="btn-secondary text-sm" @click="successResult = null">
-          Registrar otra venta
+          Registrar otro ingreso
         </button>
       </div>
     </div>
 
     <form class="space-y-5" @submit.prevent="handleSubmit">
-      <!-- Payment method selector -->
-      <section class="card space-y-3">
-        <label class="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-          Método de pago
-        </label>
-        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <button
-            type="button"
-            class="min-h-[52px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
-            :class="
-              paymentMethod === 'USD_CASH'
-                ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm dark:border-emerald-400 dark:bg-emerald-500 dark:text-slate-950'
-                : 'border-slate-300 bg-white text-slate-700 hover:border-emerald-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
-            "
-            @click="paymentMethod = 'USD_CASH'"
-          >
-            Efectivo USD
-          </button>
+      <!-- Concept + Custom Date + Payment Method -->
+      <section class="card space-y-4">
+        <div>
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            Concepto del ingreso
+          </label>
+          <div class="grid grid-cols-1 gap-1.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800 sm:grid-cols-3">
+            <button
+              type="button"
+              class="min-h-[42px] rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm"
+              :class="
+                incomeConcept === 'SALE'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              "
+              @click="incomeConcept = 'SALE'"
+            >
+              Venta
+            </button>
+            <button
+              type="button"
+              class="min-h-[42px] rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm"
+              :class="
+                incomeConcept === 'CAPITAL_BASE'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              "
+              @click="incomeConcept = 'CAPITAL_BASE'"
+            >
+              Capital / Base
+            </button>
+            <button
+              type="button"
+              class="min-h-[42px] rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm"
+              :class="
+                incomeConcept === 'OTHER_INCOME'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              "
+              @click="incomeConcept = 'OTHER_INCOME'"
+            >
+              Otro Ingreso
+            </button>
+          </div>
+        </div>
 
-          <button
-            type="button"
-            class="min-h-[52px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
-            :class="
-              paymentMethod === 'VES_BANK'
-                ? 'border-blue-600 bg-blue-600 text-white shadow-sm dark:border-blue-400 dark:bg-blue-500 dark:text-white'
-                : 'border-slate-300 bg-white text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
-            "
-            @click="paymentMethod = 'VES_BANK'"
-          >
-            Banco Bs.D
-          </button>
+        <div>
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            Fecha y hora del ingreso
+          </label>
+          <input v-model="createdAtLocal" type="datetime-local" required class="field-input py-2.5 sm:max-w-xs">
+        </div>
 
-          <button
-            type="button"
-            class="min-h-[52px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
-            :class="
-              paymentMethod === 'MIXED'
-                ? 'border-slate-900 bg-slate-900 text-white shadow-sm dark:border-slate-200 dark:bg-slate-100 dark:text-slate-950'
-                : 'border-slate-300 bg-white text-slate-700 hover:border-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
-            "
-            @click="paymentMethod = 'MIXED'"
-          >
-            Pago Mixto
-          </button>
+        <div>
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            Moneda / Medio de ingreso
+          </label>
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <button
+              type="button"
+              class="min-h-[50px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
+              :class="
+                paymentMethod === 'USD_CASH'
+                  ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm dark:border-emerald-400 dark:bg-emerald-500 dark:text-slate-950'
+                  : 'border-slate-300 bg-white text-slate-700 hover:border-emerald-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              "
+              @click="paymentMethod = 'USD_CASH'"
+            >
+              Efectivo USD
+            </button>
+
+            <button
+              type="button"
+              class="min-h-[50px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
+              :class="
+                paymentMethod === 'VES_BANK'
+                  ? 'border-blue-600 bg-blue-600 text-white shadow-sm dark:border-blue-400 dark:bg-blue-500 dark:text-white'
+                  : 'border-slate-300 bg-white text-slate-700 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              "
+              @click="paymentMethod = 'VES_BANK'"
+            >
+              Banco Bs.D
+            </button>
+
+            <button
+              type="button"
+              class="min-h-[50px] rounded-xl border px-4 py-3 text-sm font-bold transition sm:text-base"
+              :class="
+                paymentMethod === 'MIXED'
+                  ? 'border-slate-900 bg-slate-900 text-white shadow-sm dark:border-slate-200 dark:bg-slate-100 dark:text-slate-950'
+                  : 'border-slate-300 bg-white text-slate-700 hover:border-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              "
+              @click="paymentMethod = 'MIXED'"
+            >
+              Mixto (USD + Bs.D)
+            </button>
+          </div>
         </div>
 
         <!-- Amounts -->
-        <div class="grid grid-cols-1 gap-4 pt-2 sm:grid-cols-2">
+        <div class="grid grid-cols-1 gap-4 pt-1 sm:grid-cols-2">
           <div v-if="requiresUsdCash">
             <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Total Efectivo USD recibido
+              Total Efectivo USD ingresado *
             </label>
             <input
               v-model.number="amountUsd"
               type="number"
-              step="1"
+              step="0.01"
               min="0"
-              inputmode="numeric"
+              inputmode="decimal"
               class="field-input bg-emerald-50/40 text-xl font-extrabold text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300"
             >
             <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Se sincroniza automáticamente al agregar los billetes abajo.
+              {{
+                transactionType === 'SALE'
+                  ? 'Se sincroniza automáticamente al agregar los billetes abajo.'
+                  : 'Ingresa el monto en USD y opcionalmente registra los seriales de los billetes.'
+              }}
             </p>
           </div>
 
           <div v-if="requiresVesBank">
             <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Monto recibido en Banco (Bs.D) *
+              Monto ingresado en Banco (Bs.D) *
             </label>
             <input
               v-model.number="amountVes"
@@ -289,30 +408,55 @@ async function handleSubmit() {
         </div>
       </section>
 
-      <!-- Mandatory Customer selector / quick create -->
-      <CustomerQuickSelect
-        :customers="customersData?.items ?? []"
-        :customer-id="customerId"
-        :full-name="customerFullName"
-        :phone="customerPhone"
-        :notes="customerNotes"
-        entity-label="Cliente"
-        :required="true"
-        @update:customer-id="customerId = $event"
-        @update:full-name="customerFullName = $event"
-        @update:phone="customerPhone = $event"
-        @update:notes="customerNotes = $event"
-      />
+      <!-- Customer / Origin selector -->
+      <div class="space-y-2">
+        <div
+          v-if="transactionType === 'INCOME'"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-100/90 px-3.5 py-2 text-xs text-slate-600 dark:bg-slate-800/80 dark:text-slate-300"
+        >
+          <span>
+            El cliente/origen es <strong>opcional</strong> para ingresos directos propios, pero <strong>obligatorio</strong> si registras seriales de billetes.
+          </span>
+          <button
+            type="button"
+            class="shrink-0 rounded-lg bg-white px-2.5 py-1 font-bold text-emerald-700 shadow-sm hover:bg-emerald-50 dark:bg-slate-900 dark:text-emerald-400"
+            @click="fillOwnerAsOrigin"
+          >
+            Usar: Propietario / Caja
+          </button>
+        </div>
+
+        <CustomerQuickSelect
+          :customers="customersData?.items ?? []"
+          :customer-id="customerId"
+          :full-name="customerFullName"
+          :phone="customerPhone"
+          :notes="customerNotes"
+          entity-label="Cliente / Origen"
+          :required="customerRequired"
+          @update:customer-id="customerId = $event"
+          @update:full-name="customerFullName = $event"
+          @update:phone="customerPhone = $event"
+          @update:notes="customerNotes = $event"
+        />
+      </div>
 
       <!-- Dynamic Banknotes input -->
       <BanknoteInputList
         v-if="requiresUsdCash"
         v-model="banknotes"
         :target-usd="amountUsd"
+        :allow-partial-target="transactionType === 'INCOME'"
+        :title="transactionType === 'SALE' ? 'Billetes USD recibidos (obligatorio)' : 'Billetes USD ingresados (opcional)'"
+        :subtitle="
+          transactionType === 'SALE'
+            ? 'Selecciona denominación, escribe el serial y presiona Agregar.'
+            : 'Registra los billetes con serial si deseas trazabilidad individual; el resto sumará al efectivo en caja.'
+        "
       />
 
       <!-- Optional Change / Vuelto -->
-      <section class="card space-y-3">
+      <section v-if="transactionType === 'SALE'" class="card space-y-3">
         <label class="flex cursor-pointer items-center justify-between gap-3">
           <div>
             <p class="text-sm font-bold text-slate-900 dark:text-white">
@@ -375,18 +519,17 @@ async function handleSubmit() {
       <!-- Description -->
       <section class="card">
         <label class="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-          Descripción / Producto / Referencia bancaria (opcional)
+          Descripción / Concepto / Referencia bancaria (opcional)
         </label>
         <input
           v-model="description"
           type="text"
           maxlength="500"
-          placeholder="Ej: Calzado deportivo talla 41 - Ref Pago Móvil 839201"
+          placeholder="Ej: Venta calzado talla 41, dinero base en banco, ingreso en efectivo..."
           class="field-input"
         >
       </section>
 
-      <!-- Error -->
       <p
         v-if="errorMessage"
         class="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
@@ -394,13 +537,18 @@ async function handleSubmit() {
         {{ errorMessage }}
       </p>
 
-      <!-- Submit -->
       <button
         type="submit"
         class="btn-primary w-full py-4 text-base sm:text-lg"
         :disabled="isSubmitting"
       >
-        {{ isSubmitting ? 'Guardando venta...' : 'Confirmar y Guardar Venta' }}
+        {{
+          isSubmitting
+            ? 'Guardando...'
+            : incomeConcept === 'SALE'
+              ? 'Confirmar y Guardar Venta'
+              : 'Confirmar y Guardar Ingreso'
+        }}
       </button>
     </form>
   </div>

@@ -31,6 +31,11 @@ const newNotes = ref('')
 const isCreating = ref(false)
 const createError = ref<string | null>(null)
 
+const editingCustomer = ref<CustomerDirectoryItemDto | null>(null)
+const deletingCustomer = ref<CustomerDirectoryItemDto | null>(null)
+const isDeleting = ref(false)
+const deleteError = ref<string | null>(null)
+
 function toggleExpand(id: string) {
   expandedCustomerId.value = expandedCustomerId.value === id ? null : id
 }
@@ -65,6 +70,26 @@ async function handleCreateCustomer() {
     isCreating.value = false
   }
 }
+
+async function confirmDeleteCustomer() {
+  if (!deletingCustomer.value) return
+  isDeleting.value = true
+  deleteError.value = null
+
+  try {
+    await $fetch(`/api/customers/${deletingCustomer.value.id}`, {
+      method: 'DELETE',
+    })
+    deletingCustomer.value = null
+    await refresh()
+  } catch (err: unknown) {
+    deleteError.value =
+      (err as { data?: { message?: string }; message?: string })?.data?.message ||
+      'No se pudo eliminar el cliente.'
+  } finally {
+    isDeleting.value = false
+  }
+}
 </script>
 
 <template>
@@ -75,7 +100,7 @@ async function handleCreateCustomer() {
           Directorio de Clientes y Proveedores
         </h1>
         <p class="text-sm text-slate-500 dark:text-slate-400">
-          Historial completo de billetes entregados por cada persona.
+          Crea, edita o elimina clientes y consulta su historial completo de billetes entregados.
         </p>
       </div>
       <button
@@ -198,8 +223,8 @@ async function handleCreateCustomer() {
             </p>
           </div>
 
-          <div class="flex shrink-0 items-center gap-3">
-            <div class="text-right">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="mr-1 text-right">
               <p class="text-sm font-extrabold text-emerald-700 dark:text-emerald-400">
                 {{ formatUsd(customer.totalUsdDelivered) }}
               </p>
@@ -209,10 +234,24 @@ async function handleCreateCustomer() {
             </div>
             <button
               type="button"
-              class="btn-secondary min-h-[38px] py-1.5 text-xs"
+              class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
+              @click="editingCustomer = customer"
+            >
+              Editar
+            </button>
+            <button
+              type="button"
+              class="rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300"
+              @click="deletingCustomer = customer; deleteError = null"
+            >
+              Eliminar
+            </button>
+            <button
+              type="button"
+              class="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
               @click="toggleExpand(customer.id)"
             >
-              {{ expandedCustomerId === customer.id ? 'Ocultar' : 'Ver historial' }}
+              {{ expandedCustomerId === customer.id ? 'Ocultar' : 'Historial' }}
             </button>
           </div>
         </div>
@@ -254,5 +293,27 @@ async function handleCreateCustomer() {
         </div>
       </article>
     </div>
+
+    <!-- Edit & Delete Customer Modals -->
+    <EditCustomerModal
+      :open="Boolean(editingCustomer)"
+      :customer="editingCustomer"
+      @close="editingCustomer = null"
+      @saved="refresh()"
+    />
+
+    <ConfirmDeleteModal
+      :open="Boolean(deletingCustomer)"
+      title="Eliminar cliente"
+      :message="
+        deletingCustomer
+          ? `¿Estás seguro de eliminar a ${deletingCustomer.fullName}? Si tiene billetes o transacciones asociadas, la eliminación será bloqueada para proteger la trazabilidad.`
+          : ''
+      "
+      :is-deleting="isDeleting"
+      :error-message="deleteError"
+      @cancel="deletingCustomer = null; deleteError = null"
+      @confirm="confirmDeleteCustomer"
+    />
   </div>
 </template>

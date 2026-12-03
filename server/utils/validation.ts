@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+export const uuidParamSchema = z.string().uuid('Identificador UUID inválido.')
+
 export const banknoteDenominationSchema = z.union([
   z.literal(1),
   z.literal(2),
@@ -36,8 +38,23 @@ const optionalTrimmedString = (maxLength: number) =>
     .optional()
     .transform((val) => (val && val.length > 0 ? val : null))
 
+const optionalIsoDateSchema = z
+  .string()
+  .trim()
+  .nullable()
+  .optional()
+  .transform((val) => {
+    if (!val) return null
+    const parsed = new Date(val)
+    return Number.isNaN(parsed.getTime()) ? 'INVALID_DATE' : parsed.toISOString()
+  })
+  .refine((val) => val !== 'INVALID_DATE', {
+    message: 'Formato de fecha y hora inválido.',
+  })
+
 export const createSaleSchema = z
   .object({
+    transactionType: z.enum(['SALE', 'INCOME']).default('SALE'),
     paymentMethod: z.enum(['USD_CASH', 'VES_BANK', 'MIXED']),
     amountUsd: z.coerce.number().min(0).multipleOf(0.01).default(0),
     amountVes: z.coerce.number().min(0).multipleOf(0.01).default(0),
@@ -51,13 +68,15 @@ export const createSaleSchema = z
     appliedRateId: optionalUuidSchema,
     description: optionalTrimmedString(500),
     banknotes: z.array(banknoteInputSchema).default([]),
+    createdAt: optionalIsoDateSchema,
   })
   .superRefine((data, ctx) => {
-    if (!data.customerId && !data.customerFullName) {
+    const needsCustomer = data.transactionType === 'SALE' || data.banknotes.length > 0
+    if (needsCustomer && !data.customerId && !data.customerFullName) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['customerFullName'],
-        message: 'Debes seleccionar un cliente existente o ingresar el nombre de un cliente nuevo.',
+        message: 'Debes seleccionar un cliente existente o ingresar el nombre del cliente.',
       })
     }
 
@@ -66,14 +85,14 @@ export const createSaleSchema = z
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['amountUsd'],
-          message: 'Para ventas en efectivo USD, el monto en dólares debe ser mayor a 0.',
+          message: 'Para ingresos en efectivo USD, el monto en dólares debe ser mayor a 0.',
         })
       }
       if (data.amountVes !== 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['amountVes'],
-          message: 'Para ventas solo en USD efectivo, el monto en Bs.D debe ser 0.',
+          message: 'Para ingresos solo en USD efectivo, el monto en Bs.D debe ser 0.',
         })
       }
     }
@@ -83,14 +102,14 @@ export const createSaleSchema = z
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['amountVes'],
-          message: 'Para ventas en banco Bs.D, el monto en bolívares debe ser mayor a 0.',
+          message: 'Para ingresos en banco Bs.D, el monto en bolívares debe ser mayor a 0.',
         })
       }
       if (data.amountUsd !== 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['amountUsd'],
-          message: 'Para ventas solo en Bs.D, el monto en USD debe ser 0.',
+          message: 'Para ingresos solo en Bs.D, el monto en USD debe ser 0.',
         })
       }
     }
@@ -106,19 +125,35 @@ export const createSaleSchema = z
     }
 
     if (data.amountUsd > 0) {
-      if (data.banknotes.length === 0) {
+      if (data.transactionType === 'SALE' && data.banknotes.length === 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['banknotes'],
           message: 'Debes registrar al menos un billete con su número de serial.',
         })
-      } else {
+      }
+
+      if (data.banknotes.length > 0) {
         const sum = data.banknotes.reduce((acc, item) => acc + item.denomination, 0)
-        if (Math.round(sum * 100) !== Math.round(data.amountUsd * 100)) {
+        if (
+          data.transactionType === 'SALE' &&
+          Math.round(sum * 100) !== Math.round(data.amountUsd * 100)
+        ) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ['banknotes'],
             message: `La suma de los billetes ($${sum}) debe coincidir con el monto en USD ($${data.amountUsd}).`,
+          })
+        }
+
+        if (
+          data.transactionType === 'INCOME' &&
+          Math.round(sum * 100) > Math.round(data.amountUsd * 100)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['banknotes'],
+            message: `La suma de los billetes ($${sum}) no puede superar el monto en USD ($${data.amountUsd}).`,
           })
         }
 
@@ -162,6 +197,7 @@ export const createUsdPurchaseSchema = z
     description: optionalTrimmedString(500),
     banknotes: z.array(banknoteInputSchema).min(1, 'Debes registrar los seriales de los billetes USD adquiridos.'),
     allowNegativeBalance: z.boolean().optional().default(false),
+    createdAt: optionalIsoDateSchema,
   })
   .superRefine((data, ctx) => {
     if (!data.customerId && !data.supplierFullName) {
@@ -191,45 +227,6 @@ export const createUsdPurchaseSchema = z
     }
   })
 
-export const createOpeningBalanceSchema = z
-  .object({
-    transactionType: z.enum(['OPENING_BALANCE', 'ADJUSTMENT']).default('OPENING_BALANCE'),
-    amountVes: z.coerce.number().min(0).multipleOf(0.01).default(0),
-    amountUsd: z.coerce.number().min(0).multipleOf(0.01).default(0),
-    description: optionalTrimmedString(500),
-    customerId: optionalUuidSchema,
-    banknotes: z.array(banknoteInputSchema).default([]),
-  })
-  .superRefine((data, ctx) => {
-    if (data.amountVes <= 0 && data.amountUsd <= 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['amountVes'],
-        message: 'Debes ingresar un monto mayor a 0 en Bs.D, en USD, o en ambos.',
-      })
-    }
-
-    if (data.banknotes.length > 0) {
-      const sum = data.banknotes.reduce((acc, item) => acc + item.denomination, 0)
-      if (sum > data.amountUsd) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['banknotes'],
-          message: `La suma de billetes ($${sum}) no puede superar el monto total USD ingresado ($${data.amountUsd}).`,
-        })
-      }
-
-      const uniqueSerials = new Set(data.banknotes.map((b) => b.serialNumber))
-      if (uniqueSerials.size !== data.banknotes.length) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['banknotes'],
-          message: 'Existen seriales duplicados en los billetes iniciales.',
-        })
-      }
-    }
-  })
-
 export const createCashOutSchema = z
   .object({
     transactionType: z.enum(['CASH_OUT', 'EXPENSE']).default('CASH_OUT'),
@@ -240,6 +237,7 @@ export const createCashOutSchema = z
     description: z.string().trim().min(3, 'Indica el motivo o descripción de la salida.').max(500),
     spentBanknoteIds: z.array(z.string().uuid()).default([]),
     allowNegativeBalance: z.boolean().optional().default(false),
+    createdAt: optionalIsoDateSchema,
   })
   .superRefine((data, ctx) => {
     if (data.paymentMethod === 'USD_CASH' && (data.amountUsd <= 0 || data.amountVes !== 0)) {
@@ -275,13 +273,58 @@ export const createCashOutSchema = z
     }
   })
 
+export const updateTransactionSchema = z
+  .object({
+    transactionType: z.enum([
+      'SALE',
+      'INCOME',
+      'USD_PURCHASE',
+      'EXPENSE',
+      'CASH_OUT',
+    ]),
+    paymentMethod: z.enum(['USD_CASH', 'VES_BANK', 'MIXED']),
+    amountUsd: z.coerce.number().min(0).multipleOf(0.01).default(0),
+    amountVes: z.coerce.number().min(0).multipleOf(0.01).default(0),
+    changeUsd: z.coerce.number().min(0).multipleOf(0.01).default(0),
+    changeVes: z.coerce.number().min(0).multipleOf(0.01).default(0),
+    appliedRateId: optionalUuidSchema,
+    customerId: optionalUuidSchema,
+    description: optionalTrimmedString(500),
+    createdAt: optionalIsoDateSchema,
+  })
+  .superRefine((data, ctx) => {
+    if (data.amountUsd <= 0 && data.amountVes <= 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amountUsd'],
+        message: 'Al menos el monto en USD o en Bs.D debe ser mayor a 0.',
+      })
+    }
+  })
+
+export const updateBanknoteSchema = z.object({
+  serialNumber: z
+    .string()
+    .trim()
+    .min(3, 'El serial debe tener al menos 3 caracteres.')
+    .max(30, 'El serial no puede superar 30 caracteres.')
+    .transform((value) => value.toUpperCase()),
+  denomination: banknoteDenominationSchema,
+  customerId: z.string().uuid('Debes seleccionar un cliente válido.'),
+  status: z.enum(['IN_HAND', 'SPENT', 'COUNTERFEIT']),
+  receivedAt: optionalIsoDateSchema,
+})
+
 export const createExchangeRateSchema = z.object({
   currencyCode: z.enum(['EUR', 'USDT']),
   rateValue: z.coerce
     .number()
     .positive('La tasa de cambio debe ser mayor a 0.')
     .max(9999999999, 'La tasa excede el rango permitido.'),
+  recordedAt: optionalIsoDateSchema,
 })
+
+export const updateExchangeRateSchema = createExchangeRateSchema
 
 export const updateBanknoteStatusSchema = z.object({
   status: z.enum(['IN_HAND', 'SPENT', 'COUNTERFEIT']),
@@ -292,3 +335,5 @@ export const createCustomerSchema = z.object({
   phone: optionalTrimmedString(40),
   notes: optionalTrimmedString(500),
 })
+
+export const updateCustomerSchema = createCustomerSchema

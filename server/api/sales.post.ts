@@ -12,7 +12,7 @@ export default defineEventHandler(async (event) => {
     throw createError({
       statusCode: 400,
       statusMessage: 'Validation Error',
-      message: firstIssue?.message || 'Datos de venta inválidos.',
+      message: firstIssue?.message || 'Datos de ingreso inválidos.',
       data: parsed.error.flatten(),
     })
   }
@@ -36,6 +36,8 @@ export default defineEventHandler(async (event) => {
     p_change_usd: Number(payload.changeUsd.toFixed(2)),
     p_change_ves: Number(payload.changeVes.toFixed(2)),
     p_change_banknote_ids: payload.changeBanknoteIds,
+    p_transaction_type: payload.transactionType,
+    p_created_at: payload.createdAt ?? null,
   })
 
   if (error) {
@@ -46,6 +48,7 @@ export default defineEventHandler(async (event) => {
     success: true,
     result: {
       transactionId: data.transaction_id,
+      transactionType: data.transaction_type,
       customerId: data.customer_id,
       paymentMethod: data.payment_method,
       amountUsd: Number(data.amount_usd),
@@ -54,6 +57,7 @@ export default defineEventHandler(async (event) => {
       changeVes: Number(data.change_ves ?? 0),
       banknotesInserted: Number(data.banknotes_inserted),
       changeBanknotesSpent: Number(data.change_banknotes_spent ?? 0),
+      createdAt: data.created_at,
     },
   }
 })

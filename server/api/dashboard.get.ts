@@ -1,11 +1,12 @@
 import { defineEventHandler } from 'h3'
 import { requireAuthenticatedSupabase, handleSupabaseError } from '../utils/supabase'
 import type {
+  CurrencyCode,
   DashboardSummaryResponse,
   DenominationBreakdown,
+  PaymentMethod,
   RecentTransactionDto,
   TransactionType,
-  PaymentMethod,
 } from '../../app/types/database'
 
 const EMPTY_BREAKDOWN: DenominationBreakdown = {
@@ -26,7 +27,21 @@ export default defineEventHandler(async (event): Promise<DashboardSummaryRespons
     client
       .from('transactions')
       .select(
-        'id, transaction_type, payment_method, amount_usd, amount_ves, change_usd, change_ves, description, created_at, customer:customers(full_name)',
+        `
+        id,
+        customer_id,
+        transaction_type,
+        payment_method,
+        amount_usd,
+        amount_ves,
+        change_usd,
+        change_ves,
+        applied_rate_id,
+        description,
+        created_at,
+        customer:customers(full_name),
+        applied_rate:exchange_rates(id, currency_code, rate_value)
+      `,
       )
       .order('created_at', { ascending: false })
       .limit(12),
@@ -48,6 +63,12 @@ export default defineEventHandler(async (event): Promise<DashboardSummaryRespons
       ? (customerRel[0]?.full_name ?? null)
       : (customerRel?.full_name ?? null)
 
+    const rateRel = tx.applied_rate as
+      | { id: string; currency_code: CurrencyCode; rate_value: number | string }
+      | { id: string; currency_code: CurrencyCode; rate_value: number | string }[]
+      | null
+    const rateObj = Array.isArray(rateRel) ? (rateRel[0] ?? null) : rateRel
+
     return {
       id: tx.id,
       transactionType: tx.transaction_type as TransactionType,
@@ -58,7 +79,16 @@ export default defineEventHandler(async (event): Promise<DashboardSummaryRespons
       changeVes: Number(tx.change_ves ?? 0),
       description: tx.description,
       createdAt: tx.created_at,
+      customerId: tx.customer_id,
       customerName,
+      appliedRateId: tx.applied_rate_id,
+      appliedRate: rateObj
+        ? {
+            id: rateObj.id,
+            currencyCode: rateObj.currency_code,
+            rateValue: Number(rateObj.rate_value),
+          }
+        : null,
     }
   })
 

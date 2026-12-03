@@ -34,6 +34,14 @@ export function handleSupabaseError(error: { code?: string; message?: string; de
     })
   }
 
+  if (error.code === '23503') {
+    throw createError({
+      statusCode: 409,
+      statusMessage: 'Conflict',
+      message: 'No se puede eliminar este registro porque tiene movimientos o billetes asociados.',
+    })
+  }
+
   if (error.code === '22P02') {
     throw createError({
       statusCode: 400,
@@ -42,11 +50,23 @@ export function handleSupabaseError(error: { code?: string; message?: string; de
     })
   }
 
+  if (error.code === 'PGRST116') {
+    throw createError({
+      statusCode: 404,
+      statusMessage: 'Not Found',
+      message: 'El registro solicitado no existe.',
+    })
+  }
+
   if (error.code === 'P0001') {
     const raw = error.message ?? 'Error de validación en la base de datos.'
     let friendly = raw
+    let statusCode = 400
 
-    if (raw.includes('Insufficient VES bank balance')) {
+    if (raw.includes('Transaction not found')) {
+      statusCode = 404
+      friendly = 'No se encontró la transacción especificada.'
+    } else if (raw.includes('Insufficient VES bank balance')) {
       friendly = 'Saldo insuficiente en el banco (Bs.D) para realizar esta operación.'
     } else if (raw.includes('Insufficient USD cash balance')) {
       friendly = 'Saldo insuficiente en efectivo USD en caja para realizar esta salida.'
@@ -61,12 +81,12 @@ export function handleSupabaseError(error: { code?: string; message?: string; de
     } else if (raw.includes('not currently IN_HAND')) {
       friendly = 'Uno o más billetes seleccionados ya no se encuentran En Caja.'
     } else if (raw.includes('A customer is required')) {
-      friendly = 'Debes seleccionar o registrar el cliente para completar esta venta.'
+      friendly = 'Debes seleccionar o registrar el cliente para completar esta operación.'
     }
 
     throw createError({
-      statusCode: 400,
-      statusMessage: 'Validation Error',
+      statusCode,
+      statusMessage: statusCode === 404 ? 'Not Found' : 'Validation Error',
       message: friendly,
     })
   }

@@ -28,6 +28,7 @@ export default defineEventHandler(async (event) => {
     p_description: payload.description,
     p_spent_banknote_ids: payload.spentBanknoteIds,
     p_allow_negative_balance: payload.allowNegativeBalance ?? false,
+    p_created_at: payload.createdAt ?? null,
   })
 
   if (error) {
@@ -45,6 +46,7 @@ export default defineEventHandler(async (event) => {
       banknotesMarkedSpent: Number(data.banknotes_marked_spent),
       newUsdCashBalance: Number(data.new_usd_cash_balance),
       newBankBalanceVes: Number(data.new_bank_balance_ves),
+      createdAt: data.created_at,
     },
   }
 })

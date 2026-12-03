@@ -16,8 +16,10 @@ export default defineEventHandler(async (event): Promise<{ items: BanknoteSearch
 
   const rawSearch = typeof query.q === 'string' ? query.q.trim().toUpperCase() : ''
   const rawStatus = typeof query.status === 'string' ? query.status.trim().toUpperCase() : ''
-  const parsedLimit = Number(query.limit ?? 50)
-  const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 200) : 50
+  const from = typeof query.from === 'string' ? query.from.trim() : ''
+  const to = typeof query.to === 'string' ? query.to.trim() : ''
+  const parsedLimit = Number(query.limit ?? 100)
+  const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 250) : 100
 
   let dbQuery = client
     .from('banknotes')
@@ -55,6 +57,13 @@ export default defineEventHandler(async (event): Promise<{ items: BanknoteSearch
 
   if (VALID_STATUS_FILTERS.has(rawStatus as BanknoteStatus)) {
     dbQuery = dbQuery.eq('status', rawStatus as BanknoteStatus)
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    dbQuery = dbQuery.gte('received_at', `${from}T00:00:00.000Z`)
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    dbQuery = dbQuery.lte('received_at', `${to}T23:59:59.999Z`)
   }
 
   const { data, error } = await dbQuery

@@ -58,13 +58,13 @@ ALTER TABLE public.transactions
 ALTER TABLE public.transactions
   ADD COLUMN IF NOT EXISTS change_ves NUMERIC(14, 2) NOT NULL DEFAULT 0.00;
 
--- Migrate any legacy non-unified inflow types safely into INCOME before tightening constraint
+-- Drop old type constraint first, migrate legacy rows into INCOME, then enforce unified constraint
+ALTER TABLE public.transactions
+  DROP CONSTRAINT IF EXISTS chk_transactions_type;
+
 UPDATE public.transactions
 SET transaction_type = 'INCOME'
 WHERE transaction_type NOT IN ('SALE', 'INCOME', 'USD_PURCHASE', 'EXPENSE', 'CASH_OUT');
-
-ALTER TABLE public.transactions
-  DROP CONSTRAINT IF EXISTS chk_transactions_type;
 
 ALTER TABLE public.transactions
   ADD CONSTRAINT chk_transactions_type CHECK (
